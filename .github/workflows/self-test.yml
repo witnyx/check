@@ -1,0 +1,84 @@
+# Runs the Action from this commit on Linux, macOS and Windows against the latest Witnyx release and the live
+# sources: a fixture with log4j-core 2.14.1 must fail with an actively exploited finding, and a clean fixture must
+# pass. It runs only in a public repository (spec D23): before the launch every job is skipped, and the CLI has no
+# public release to download yet.
+name: Self-test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '41 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  action:
+    if: ${{ !github.event.repository.private }}
+    name: action (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: A vulnerable SBOM fails the check
+        id: vulnerable
+        continue-on-error: true
+        uses: ./
+        with:
+          sbom: test/fixtures/log4j-2.14.1.cdx.json
+          verify-signature: 'true'
+          upload-sarif: 'false'
+          artifact-name: report-vulnerable-${{ matrix.os }}
+          report-file: vulnerable.json
+          sarif-file: vulnerable.sarif
+      - name: A clean SBOM passes
+        id: clean
+        uses: ./
+        with:
+          sbom: test/fixtures/clean.cdx.json
+          verify-signature: 'true'
+          upload-sarif: 'false'
+          artifact-name: report-clean-${{ matrix.os }}
+          report-file: clean.json
+          sarif-file: clean.sarif
+      - name: Compare the outputs with what each SBOM must give
+        shell: bash
+        env:
+          VULNERABLE_RESULT: ${{ steps.vulnerable.outputs.result }}
+          VULNERABLE_CODE: ${{ steps.vulnerable.outputs.exit-code }}
+          VULNERABLE_EXPLOITED: ${{ steps.vulnerable.outputs.exploited-count }}
+          CLEAN_RESULT: ${{ steps.clean.outputs.result }}
+          CLEAN_CODE: ${{ steps.clean.outputs.exit-code }}
+        run: |
+          test "$VULNERABLE_RESULT" = fail
+          test "$VULNERABLE_CODE" = 1
+          test "$VULNERABLE_EXPLOITED" -ge 1
+          test "$CLEAN_RESULT" = pass
+          test "$CLEAN_CODE" = 0
+          test -s vulnerable.sarif
+
+  sarif-upload:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The findings reach code scanning
+        uses: ./
+        with:
+          sbom: test/fixtures/clean.cdx.json

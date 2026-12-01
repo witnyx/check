@@ -1,0 +1,139 @@
+name: Witnyx release check
+description: Check an SBOM for actively exploited vulnerabilities, end-of-life components, SBOM quality and disclosure gaps.
+author: Witnyx
+branding:
+  icon: check-circle
+  color: blue
+
+inputs:
+  version:
+    description: The Witnyx release to run, latest or a version such as 0.1.0.
+    default: latest
+  sbom:
+    description: The path of the SBOM, from the workspace root. Empty, witnyx check looks for it in the workspace.
+    default: ''
+  fail-on:
+    description: When the job fails (witnyx check --fail-on). Always passed, so a change to .witnyx.yml cannot weaken it.
+    default: exploited
+  args:
+    description: More arguments for witnyx check, split on spaces (quotes are not read). They must not set --repo-dir.
+    default: ''
+  sarif-file:
+    description: Where the SARIF report is written.
+    default: witnyx.sarif
+  upload-sarif:
+    description: Upload the SARIF report to GitHub code scanning (needs security-events write).
+    default: 'true'
+  report-file:
+    description: Where the JSON report is written.
+    default: witnyx-report.json
+  keep-report:
+    description: Keep the JSON, Markdown and SARIF reports as a workflow artifact for 90 days.
+    default: 'true'
+  artifact-name:
+    description: The name of that artifact. Give each use of the Action in one workflow its own name.
+    default: witnyx-report
+  cache:
+    description: Keep the downloaded public data in the Actions cache, saved once a day.
+    default: 'true'
+  verify-signature:
+    description: Check the Sigstore signature of SHA256SUMS. auto checks when cosign is installed; true requires it.
+    default: auto
+
+outputs:
+  result:
+    description: pass, fail, incomplete, or error when the check could not run.
+    value: ${{ steps.run.outputs.result }}
+  exit-code:
+    description: The exit code of witnyx check (0, 1 or 2).
+    value: ${{ steps.run.outputs.exit-code }}
+  exploited-count:
+    description: The number of actively exploited findings.
+    value: ${{ steps.run.outputs.exploited-count }}
+  report-file:
+    description: The path of the JSON report.
+    value: ${{ steps.run.outputs.report-file }}
+  sarif-file:
+    description: The path of the SARIF report.
+    value: ${{ steps.run.outputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Witnyx
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_VERIFY_SIGNATURE: ${{ inputs.verify-signature }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/install.sh"
+
+    - name: Name today's data cache
+      id: day
+      if: inputs.cache == 'true'
+      shell: bash
+      run: echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+    # The uploads/ folder is never cached: it is the state of witnyx upload, which a dated key would bring back.
+    - name: Restore the data cache
+      id: cache
+      if: inputs.cache == 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ runner.temp }}/witnyx-cache
+          !${{ runner.temp }}/witnyx-cache/uploads
+        key: witnyx-data-${{ runner.os }}-${{ steps.day.outputs.day }}
+        restore-keys: witnyx-data-${{ runner.os }}-
+
+    - name: Release security check
+      id: run
+      shell: bash
+      env:
+        INPUT_SBOM: ${{ inputs.sbom }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_ARGS: ${{ inputs.args }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_REPORT_FILE: ${{ inputs.report-file }}
+        CACHE_DIR: ${{ runner.temp }}/witnyx-cache
+      run: bash "$GITHUB_ACTION_PATH/scripts/run.sh"
+
+    - name: Save the data cache
+      if: ${{ !cancelled() && inputs.cache == 'true' && steps.cache.outputs.cache-hit != 'true' && steps.run.outcome == 'success' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ runner.temp }}/witnyx-cache
+          !${{ runner.temp }}/witnyx-cache/uploads
+        key: ${{ steps.cache.outputs.cache-primary-key }}
+
+    - name: Upload the findings to code scanning
+      if: ${{ !cancelled() && inputs.upload-sarif == 'true' && steps.run.outputs.sarif-present == 'true' }}
+      uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      with:
+        sarif_file: ${{ steps.run.outputs.sarif-file }}
+        category: witnyx
+
+    - name: Keep the reports
+      if: ${{ !cancelled() && inputs.keep-report == 'true' && steps.run.outcome == 'success' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: |
+          ${{ steps.run.outputs.report-file }}
+          ${{ steps.run.outputs.markdown-file }}
+          ${{ steps.run.outputs.sarif-file }}
+        if-no-files-found: ignore
+        retention-days: 90
+
+    - name: End the job with the check's exit code
+      if: ${{ !cancelled() && steps.run.outcome == 'success' }}
+      shell: bash
+      env:
+        EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+        RESULT: ${{ steps.run.outputs.result }}
+      run: |
+        if [ "$EXIT_CODE" != 0 ]; then
+          echo "::error title=Witnyx::witnyx check ended with exit code $EXIT_CODE (result: $RESULT). The run summary has the report."
+          exit "$EXIT_CODE"
+        fi

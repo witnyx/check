@@ -1,0 +1,31 @@
+# Every push and pull request: lint the Action and its scripts and run their offline tests. Linux only, so it fits
+# the private minutes (spec D23); self-test.yml runs the Action itself on three systems once the repository is public.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install actionlint 1.7.12 (checksum pinned)
+        run: |
+          curl -fsSLO https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint_1.7.12_linux_amd64.tar.gz" | sha256sum --check
+          tar -xzf actionlint_1.7.12_linux_amd64.tar.gz actionlint
+      - name: Lint the workflows
+        run: ./actionlint -color
+      - name: Lint the scripts
+        run: shellcheck scripts/*.sh test/*.sh
+      - name: Run the offline tests
+        run: bash test/run-tests.sh
