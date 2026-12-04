@@ -8,6 +8,7 @@ set -euo pipefail
 : "${INPUT_VERSION:?}" "${INPUT_VERIFY_SIGNATURE:?}" "${RUNNER_OS:?}" "${RUNNER_ARCH:?}" "${RUNNER_TEMP:?}"
 : "${GITHUB_PATH:?}" "${GITHUB_OUTPUT:?}"
 
+check_release_source
 asset=$(asset_for "$RUNNER_OS" "$RUNNER_ARCH")
 tag=$(tag_for "$INPUT_VERSION")
 dir="$RUNNER_TEMP/witnyx-bin"

@@ -4,6 +4,8 @@
 # summary and, on a pull request, to one comment that is updated in place. Nothing here fails the job: a release
 # without the files, a CLI without diff, or a comment that cannot be written is a notice or a warning.
 set -uo pipefail
+# shellcheck source=scripts/lib.sh
+. "$(dirname "$0")/lib.sh"
 
 : "${INPUT_BASELINE?}" "${INPUT_PR_COMMENT?}" "${INPUT_REPORT_FILE:?}" "${RUNNER_TEMP:?}"
 : "${GITHUB_OUTPUT:?}" "${GITHUB_STEP_SUMMARY:?}" "${GITHUB_REPOSITORY:?}"
@@ -26,6 +28,11 @@ annotate() {
 }
 
 if [ -z "$INPUT_BASELINE" ]; then
+  exit 0
+fi
+# A path with a line break is refused here too, as run.sh refuses it, and not repeated in the warning.
+if ! one_line "${INPUT_SBOM:-}" || ! one_line "$INPUT_REPORT_FILE"; then
+  annotate warning "The inputs sbom and report-file must be one line each; the diff was not made."
   exit 0
 fi
 case "$INPUT_PR_COMMENT" in
@@ -73,7 +80,7 @@ sbom=${INPUT_SBOM:-}
 if [ -z "$sbom" ] && [ "$report_ok" = true ]; then
   sbom=$(jq -r '.sbom.path // empty' "$INPUT_REPORT_FILE" 2>/dev/null)
 fi
-if [ -n "$sbom" ] && [ "$sbom" != - ] && [ -f "$sbom" ]; then
+if [ -n "$sbom" ] && [ "$sbom" != - ] && one_line "$sbom" && [ -f "$sbom" ]; then
   new+=(--new "$sbom")
 else
   sbom=
@@ -120,7 +127,7 @@ fi
   echo "diff-file=$json"
   echo "diff-markdown-file=$markdown"
 } >> "$GITHUB_OUTPUT"
-echo "witnyx/check: compared with $tag; changed: $(jq -r '.changed' "$json" 2>/dev/null)"
+echo "witnyx/check: compared with $tag; changed: $(jq -r '.changed | if type == "boolean" then tostring else "unknown" end' "$json" 2>/dev/null)"
 
 # The pull-request comment.
 if [ "$INPUT_PR_COMMENT" != true ] || [ "${GITHUB_EVENT_NAME:-}" != pull_request ]; then

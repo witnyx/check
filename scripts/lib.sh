@@ -1,8 +1,31 @@
 # Functions shared by install.sh, run.sh and the tests of the Witnyx Action. Source it; it runs nothing.
 # shellcheck shell=bash
 
-# The CLI's repository. The tests point it at a folder of fixtures (file://).
-REPO_URL=${WITNYX_REPO_URL:-https://github.com/witnyx/witnyx}
+# The CLI's repository. Its release workflow signs SHA256SUMS, and the signature is always checked against it.
+WITNYX_REPO=https://github.com/witnyx/witnyx
+# Where releases are downloaded from: the repository, or for the offline tests a folder of fixtures
+# (WITNYX_REPO_URL=file://...). check_release_source refuses any other address.
+REPO_URL=${WITNYX_REPO_URL:-$WITNYX_REPO}
+# A release version, with or without its v: 1.2.3 or 1.2.3-rc.1. Tags are v and a version.
+VERSION_RE='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z][0-9A-Za-z.-]*)?'
+
+# check_release_source: fails unless releases come from the CLI's repository or a file:// folder. WITNYX_REPO_URL
+# exists only for the offline tests; refused rather than ignored, so that nobody believes a mirror is in use.
+check_release_source() {
+  case "$REPO_URL" in
+    "$WITNYX_REPO" | file://*) return 0 ;;
+  esac
+  echo "witnyx/check: WITNYX_REPO_URL is only for the Action's offline tests and must be a file:// address; unset it to download Witnyx from $WITNYX_REPO" >&2
+  return 1
+}
+
+# one_line VALUE: fails when VALUE holds a line break (LF or CR), which could add lines of its own to a file such as
+# $GITHUB_OUTPUT, or start a workflow command in the log.
+one_line() {
+  case "$1" in
+    *$'\n'* | *$'\r'*) return 1 ;;
+  esac
+}
 
 # asset_for OS ARCH: the release asset for a runner, from RUNNER_OS and RUNNER_ARCH.
 asset_for() {
@@ -22,15 +45,22 @@ asset_for() {
   esac
 }
 
-# tag_from_url URL: the tag at the end of a release page address (.../releases/tag/v1.2.3).
+# tag_from_url URL: the tag at the end of a release page address (.../releases/tag/v1.2.3). It must be v and a
+# version, as for the input version: it goes into the download addresses, the signature identity and the outputs.
 tag_from_url() {
+  local tag
   case "$1" in
-    */releases/tag/v*) echo "${1##*/}" ;;
+    */releases/tag/*) tag=${1##*/} ;;
     *)
       echo "witnyx/check: $REPO_URL has no published release yet" >&2
       return 1
       ;;
   esac
+  if ! [[ "$tag" =~ ^v${VERSION_RE}$ ]]; then
+    echo "witnyx/check: the latest release of $REPO_URL is not tagged v and a version such as v1.2.3; set the input version" >&2
+    return 1
+  fi
+  echo "$tag"
 }
 
 # tag_for VERSION: the release tag for the version input: latest (asks GitHub once), X.Y.Z or vX.Y.Z.
@@ -42,7 +72,7 @@ tag_for() {
       return 1
     fi
     tag_from_url "$url"
-  elif [[ "$1" =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+  elif [[ "$1" =~ ^v?${VERSION_RE}$ ]]; then
     echo "v${1#v}"
   else
     echo "witnyx/check: version must be latest or a version such as 0.1.0, not '$1'" >&2
@@ -76,10 +106,16 @@ verify_sum() {
   echo "witnyx/check: $name matches SHA256SUMS"
 }
 
+# signer_identity TAG: the certificate identity that must have signed SHA256SUMS of TAG: the release workflow of the
+# CLI's repository at that tag, wherever the files were downloaded from.
+signer_identity() {
+  echo "$WITNYX_REPO/.github/workflows/release.yml@refs/tags/$1"
+}
+
 # verify_signature SUMS BUNDLE TAG MODE: checks the Sigstore bundle of SUMS. MODE is the verify-signature input:
 # auto checks when cosign is on the PATH, true requires cosign, false skips the check.
 verify_signature() {
-  local sums=$1 bundle=$2 tag=$3 mode=$4
+  local sums=$1 bundle=$2 tag=$3 mode=$4 identity
   case "$mode" in
     false)
       echo "witnyx/check: the signature of SHA256SUMS is not checked (verify-signature: false)"
@@ -99,11 +135,12 @@ verify_signature() {
     echo "witnyx/check: cosign is not installed, so only the SHA-256 is checked; add sigstore/cosign-installer to check the signature too"
     return 0
   fi
+  identity=$(signer_identity "$tag")
   if ! cosign verify-blob --bundle "$bundle" \
-    --certificate-identity "$REPO_URL/.github/workflows/release.yml@refs/tags/$tag" \
+    --certificate-identity "$identity" \
     --certificate-oidc-issuer https://token.actions.githubusercontent.com "$sums" >/dev/null 2>&1; then
-    echo "witnyx/check: the Sigstore signature of SHA256SUMS does not verify for $tag; the binary will not run" >&2
+    echo "witnyx/check: the Sigstore signature of SHA256SUMS does not verify for $identity; the binary will not run" >&2
     return 1
   fi
-  echo "witnyx/check: SHA256SUMS is signed by release.yml of witnyx/witnyx at $tag"
+  echo "witnyx/check: SHA256SUMS is signed by $identity"
 }

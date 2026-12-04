@@ -121,8 +121,9 @@ runs:
         GH_TOKEN: ${{ github.token }}
       run: bash "$GITHUB_ACTION_PATH/scripts/diff.sh"
 
+    # Not after a check that could not run (exit code 2): its download may have stopped halfway.
     - name: Save the data cache
-      if: ${{ !cancelled() && inputs.cache == 'true' && steps.cache.outputs.cache-hit != 'true' && steps.run.outcome == 'success' }}
+      if: ${{ !cancelled() && inputs.cache == 'true' && steps.cache.outputs.cache-hit != 'true' && steps.run.outcome == 'success' && steps.run.outputs.exit-code != '2' }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
