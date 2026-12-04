@@ -43,6 +43,26 @@ check 'the signer is the release workflow of witnyx/witnyx at the tag' \
   https://github.com/witnyx/witnyx/.github/workflows/release.yml@refs/tags/v1.2.3 "$(signer_identity v1.2.3)"
 check 'verify-signature takes only auto, true or false' "witnyx/check: verify-signature must be auto, true or false, not 'yes'" \
   "$(verify_signature a b v1.0.0 yes 2>&1)"
+at_least() { if version_at_least "$1" "$2"; then echo yes; else echo no; fi; }
+check 'a later version is enough' yes "$(at_least v0.3.1 0.2.0)"
+check 'the same version is enough' yes "$(at_least v0.3.0 0.3.0)"
+check 'an earlier version is not' no "$(at_least v0.2.9 0.3.0)"
+check 'versions are compared as numbers' yes "$(at_least v0.10.0 0.3.0)"
+check 'a pre-release counts as its version' yes "$(at_least v0.2.0-rc.1 0.2.0)"
+check 'a tag that is no version is never enough' no "$(at_least nightly 0.1.0)"
+check 'no tag is never enough' no "$(at_least '' 0.1.0)"
+check 'the evidence files take the name of report-file' witnyx-report "$(evidence_stem witnyx-report.json)"
+check 'and drop its folder' api "$(evidence_stem out/api.json)"
+check 'a report-file without .json keeps its name' report "$(evidence_stem report)"
+printf '{"release":{"tag_name":"v2.0.0"}}' > "$work/release-event.json"
+check 'a release event names its release' v2.0.0 \
+  "$(GITHUB_EVENT_NAME=release GITHUB_EVENT_PATH="$work/release-event.json" GITHUB_REF_NAME=other release_tag)"
+check 'a tag push names its tag' v2.0.0-rc.1 \
+  "$(GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=tag GITHUB_REF_NAME=v2.0.0-rc.1 release_tag)"
+check 'a branch push names no release' '' "$(GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main release_tag)"
+check 'a pull request names no release' '' "$(GITHUB_EVENT_NAME=pull_request GITHUB_REF_TYPE=branch GITHUB_REF_NAME=7/merge release_tag)"
+check 'a warning is one annotation, whatever its message holds' '::warning title=T::a%0A::error::b%25' \
+  "$(annotation T warning $'a\n::error::b%')"
 
 # --- install.sh, against a fixture release ------------------------------------------------------------------
 release="$work/repo/releases/download/v9.8.7"
@@ -132,8 +152,13 @@ for a in "$@"; do
     json=*) json=${a#json=} ;;
     markdown=*) md=${a#markdown=} ;;
     sarif=*) sarif=${a#sarif=} ;;
+    html=*) html=${a#html=} ;;
   esac
 done
+case "$FAKE_RESULT" in
+  error | errordoc) ;;
+  *) if [ -n "${html:-}" ]; then echo '<html>' > "$html"; fi ;;
+esac
 case "$FAKE_RESULT" in
   pass) printf '{"result":{"status":"pass"},"summary":{"exploited":0}}' > "$json"; echo '## PASS' > "$md"; echo '{}' > "$sarif"; exit 0 ;;
   fail) printf '{"result":{"status":"fail"},"summary":{"exploited":2}}' > "$json"; echo '## FAIL' > "$md"; echo '{}' > "$sarif"; exit 1 ;;
@@ -149,10 +174,16 @@ esac
 EOF
 chmod +x "$work/bin/witnyx"
 
-# What run() runs with: the report and SARIF paths, and whether reports of an earlier run are there first.
+# What run() runs with: the report and SARIF paths, whether reports of an earlier run are there first, and the
+# input attach-to-release with the event, the tag pushed and the installed Witnyx.
 run_report=witnyx-report.json
 run_sarif=witnyx.sarif
 seed=
+run_attach=false
+run_event=push
+run_ref_type=branch
+run_ref_name=main
+run_witnyx=v0.3.1
 run() { # run RESULT ARGS SBOM: runs run.sh in the workspace folder and prints the outputs it set
   rm -rf "$work/ws" "$work/args"
   mkdir -p "$work/ws"
@@ -163,8 +194,11 @@ run() { # run RESULT ARGS SBOM: runs run.sh in the workspace folder and prints t
     echo '{}' > "$work/ws/witnyx.sarif"
     echo '## STALE' > "$work/witnyx-report.md"
   fi
+  rm -rf "$work/witnyx-evidence"
   (cd "$work/ws" && PATH="$work/bin:$PATH" FAKE_RESULT=$1 FAKE_ARGS="$work/args" INPUT_ARGS=$2 INPUT_SBOM=$3 \
     INPUT_FAIL_ON=exploited INPUT_REPORT_FILE=$run_report INPUT_SARIF_FILE=$run_sarif \
+    INPUT_ATTACH_TO_RELEASE=$run_attach WITNYX_TAG=$run_witnyx GITHUB_EVENT_NAME=$run_event \
+    GITHUB_REF_TYPE=$run_ref_type GITHUB_REF_NAME=$run_ref_name GITHUB_EVENT_PATH="$work/release-event.json" \
     CACHE_DIR="$work/cache" RUNNER_TEMP="$work" GITHUB_OUTPUT="$work/ws.output" GITHUB_STEP_SUMMARY="$work/ws.summary" \
     bash "$root/scripts/run.sh" > "$work/ws.log" 2>&1)
   echo "step=$?"
@@ -216,6 +250,42 @@ check 'and no workflow command or output line reaches the log' 0 "$(grep -c -e '
 check 'an exploited count that is not a number becomes 0' \
   "step=0${nl}result=fail${nl}exploited-count=0${nl}sarif-present=true${nl}exit-code=1" "$(run badcount '' '')"
 check 'exactly one exit-code line then too' exit-code=1 "$(grep '^exit-code=' "$work/ws.output")"
+
+# The HTML report for attach-to-release.
+html_arg() { grep -c '^html=' "$work/args"; }
+run pass '' '' >/dev/null
+check 'without attach-to-release no HTML report is asked for' 0 "$(html_arg)"
+check 'and html-file is empty' html-file= "$(grep '^html-file=' "$work/ws.output")"
+run_attach=true
+run pass '' '' >/dev/null
+check 'attach-to-release on a branch push asks for no HTML report' 0 "$(html_arg)"
+run_ref_type=tag
+run_ref_name=v1.2.0
+run pass '' '' >/dev/null
+check 'on a tag push the same check also writes the HTML report' \
+  "check --no-agent --fail-on exploited --cache-dir $work/cache --output json=witnyx-report.json --output markdown=$work/witnyx-report.md --output sarif=witnyx.sarif --output html=$work/witnyx-evidence/witnyx-report.html" \
+  "$(paste -sd' ' - < "$work/args")"
+check 'html-file names it, before exit-code' "html-file=$work/witnyx-evidence/witnyx-report.html${nl}exit-code=0" \
+  "$(tail -n 2 "$work/ws.output")"
+run_report=api.json
+run fail '' '' >/dev/null
+check 'a failing check writes it too, named after report-file' "html-file=$work/witnyx-evidence/api.html" \
+  "$(grep '^html-file=' "$work/ws.output")"
+run_report=witnyx-report.json
+run error '' '' >/dev/null
+check 'a check that cannot run names no HTML report' html-file= "$(grep '^html-file=' "$work/ws.output")"
+run_witnyx=v0.1.0
+run pass '' '' >/dev/null
+check 'Witnyx 0.1.0 is never asked for HTML, which it refuses' 0 "$(html_arg)"
+run_witnyx=v0.3.1
+run_event=release
+run_ref_type=tag
+run pass '' '' >/dev/null
+check 'a release event asks for the HTML report' 1 "$(html_arg)"
+run_attach=false
+run_event=push
+run_ref_type=branch
+run_ref_name=main
 
 # --- diff.sh, with a stand-in witnyx and gh ------------------------------------------------------------------
 mkdir -p "$work/diffbin" "$work/assets"
@@ -385,6 +455,309 @@ check 'and a warning says so without the value' '::warning title=Witnyx diff::Th
 check 'nothing is in the outputs then, and gh is not called' '0 0' \
   "$(wc -l < "$work/dws.output" | tr -d ' ') $(wc -l < "$work/gh.log" | tr -d ' ')"
 diff_report=witnyx-report.json
+
+# --- attach.sh, with a stand-in witnyx and gh ----------------------------------------------------------------
+mkdir -p "$work/attachbin"
+cat > "$work/attachbin/witnyx" <<'EOF'
+#!/bin/sh
+# Stand-in for witnyx vex export: FAKE_VEX says how it answers; it records its arguments.
+[ "$1 $2" = 'vex export' ] || exit 2
+printf '%s\n' "$@" > "$FAKE_VEX_ARGS"
+prev=
+for a in "$@"; do
+  if [ "$prev" = --output ]; then out=$a; fi
+  prev=$a
+done
+case "$FAKE_VEX" in
+  write)
+    echo 'exported CVE-2021-44228 for pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1: vulnerable_code_not_in_execute_path'
+    echo '::error::a line of the CLI that looks like a workflow command'
+    printf '{"@context":"https://openvex.dev/ns/v0.2.0"}' > "$out" ;;
+  none) echo 'nothing written: no approved entry applies to the SBOM, and an OpenVEX document needs at least one statement' ;;
+  error) echo 'error WX-CONFIG: The SBOM names no package URL for the product itself.' >&2; exit 2 ;;
+esac
+EOF
+cat > "$work/attachbin/gh" <<'EOF'
+#!/bin/sh
+# Stand-in for gh: logs each call and answers from FAKE_RELEASE, FAKE_UPLOAD and FAKE_IMMUTABLE.
+echo "$*" >> "$FAKE_GH_LOG"
+case "$1 $2" in
+  'release view')
+    case "$*" in
+      *isImmutable*)
+        if [ -z "$FAKE_IMMUTABLE" ]; then echo 'Unknown JSON field: "isImmutable"' >&2; exit 1; fi
+        echo "$FAKE_IMMUTABLE"; exit 0 ;;
+    esac
+    case "$FAKE_RELEASE" in
+      none) echo 'release not found' >&2; exit 1 ;;
+      down) echo 'error connecting to api.github.com' >&2; exit 1 ;;
+    esac ;;
+  'release upload')
+    case "$FAKE_UPLOAD" in
+      deny) echo 'HTTP 403: Resource not accessible by integration (https://api.github.com/repos/acme/app/releases/1/assets)' >&2; exit 1 ;;
+      locked) echo 'HTTP 422: Cannot modify an immutable release' >&2; exit 1 ;;
+      reset) echo 'connection reset by peer' >&2; exit 1 ;;
+    esac ;;
+esac
+EOF
+chmod +x "$work/attachbin/witnyx" "$work/attachbin/gh"
+
+approved='version: 1
+notAffected:
+  - id: CVE-2021-44228
+    component: pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1
+    justification: vulnerable_code_not_in_execute_path
+    approvedBy: Jane Doe <jane@example.com>
+    approvedOn: 2026-12-01'
+pending='version: 1
+notAffected:
+  - id: CVE-2021-44228
+    component: pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1
+    justification: vulnerable_code_not_in_execute_path
+    # approvedBy: Jane Doe, once she has read it
+    approvedBy:
+    approvedOn:'
+
+# What attach() runs with: the input, the event, the check's result and the installed Witnyx, the workspace's
+# files and config, and how the stand-ins answer.
+a_input=true
+a_event=release
+a_ref_type=tag
+a_ref_name=v9.9.9
+a_ref=refs/tags/v9.9.9
+a_result=pass
+a_witnyx=v0.3.1
+a_author=
+a_args=
+a_sbom=
+a_report=witnyx-report.json
+a_config=
+a_config_file=.witnyx.yml
+a_vex='write'
+a_release=
+a_upload=
+a_immutable=false
+attach() { # attach: runs attach.sh after a check, prints the step's status
+  rm -rf "$work/aws" "$work/atemp"
+  mkdir -p "$work/aws" "$work/atemp/witnyx-evidence"
+  : > "$work/aws.output"
+  : > "$work/aws.summary"
+  : > "$work/agh.log"
+  rm -f "$work/vex.args"
+  local sbom=${a_sbom:-bom.json} stem
+  mkdir -p "$work/aws/$(dirname "$sbom")" "$work/aws/$(dirname "$a_report")"
+  echo '{}' > "$work/aws/$sbom"
+  printf '{"result":{"status":"%s"},"sbom":{"path":"%s"}}' "$a_result" "$sbom" > "$work/aws/$a_report"
+  stem=$(evidence_stem "$a_report")
+  echo '<html>' > "$work/atemp/witnyx-evidence/$stem.html"
+  if [ -n "$a_config" ]; then
+    mkdir -p "$work/aws/$(dirname "$a_config_file")"
+    printf '%s\n' "$a_config" > "$work/aws/$a_config_file"
+  fi
+  printf '{"release":{"tag_name":"v1.2.0"}}' > "$work/arelease.json"
+  (cd "$work/aws" && PATH="$work/attachbin:$PATH" FAKE_VEX=$a_vex FAKE_VEX_ARGS="$work/vex.args" \
+    FAKE_GH_LOG="$work/agh.log" FAKE_RELEASE=$a_release FAKE_UPLOAD=$a_upload FAKE_IMMUTABLE=$a_immutable \
+    INPUT_ATTACH_TO_RELEASE=$a_input INPUT_VEX_AUTHOR=$a_author INPUT_SBOM=$a_sbom INPUT_REPORT_FILE=$a_report \
+    INPUT_ARGS=$a_args WITNYX_TAG=$a_witnyx CHECK_RESULT=$a_result HTML_FILE="$work/atemp/witnyx-evidence/$stem.html" \
+    RUNNER_TEMP="$work/atemp" GITHUB_OUTPUT="$work/aws.output" GITHUB_STEP_SUMMARY="$work/aws.summary" \
+    GITHUB_REPOSITORY=acme/app GITHUB_EVENT_NAME=$a_event GITHUB_EVENT_PATH="$work/arelease.json" GITHUB_REF=$a_ref \
+    GITHUB_REF_TYPE=$a_ref_type GITHUB_REF_NAME=$a_ref_name \
+    bash "$root/scripts/attach.sh" > "$work/aws.log" 2>&1)
+  echo "step=$?"
+}
+a_annotations() { grep '^::' "$work/aws.log"; }
+uploaded() { grep '^release upload' "$work/agh.log"; }
+gh_calls() { wc -l < "$work/agh.log" | tr -d ' '; }
+evidence="$work/atemp/witnyx-evidence"
+
+a_input=false
+check 'attach-to-release false: the step does nothing' "step=0 0" "$(attach) $(gh_calls)"
+check 'nothing is in the outputs or the summary then' '' "$(cat "$work/aws.output" "$work/aws.summary" "$work/aws.log")"
+a_input=true
+
+check 'a release event: the step stays green' step=0 "$(attach)"
+check 'the release in the event is looked up first, with a field every gh has' \
+  'release view v1.2.0 --repo acme/app --json tagName' "$(head -n 1 "$work/agh.log")"
+check 'the SBOM, the JSON report and the HTML report go to it in one upload, replacing earlier ones' \
+  "release upload --repo acme/app --clobber -- v1.2.0 bom.json witnyx-report.json $evidence/witnyx-report.html" "$(uploaded)"
+check 'the output names what was attached' 'attached=bom.json witnyx-report.json witnyx-report.html' \
+  "$(grep '^attached=' "$work/aws.output")"
+check 'the summary lists it' "### Evidence attached to the release v1.2.0${nl}${nl}- \`bom.json\`${nl}- \`witnyx-report.json\`${nl}- \`witnyx-report.html\`" \
+  "$(sed '1d' "$work/aws.summary")"
+check 'without a config, vex export does not run and nothing is said' 'no ' \
+  "$(test -e "$work/vex.args" && echo yes || echo no) $(a_annotations)"
+
+a_event=push
+a_ref_name=v1.2.0-rc.1
+attach >/dev/null
+check 'a tag push attaches to the release of that tag, draft or published' \
+  "release upload --repo acme/app --clobber -- v1.2.0-rc.1 bom.json witnyx-report.json $evidence/witnyx-report.html" "$(uploaded)"
+a_release=none
+check 'a tag push with no release: the step stays green' step=0 "$(attach)"
+check 'and a warning says to create it first, a draft being enough, with contents: write' 1 \
+  "$(a_annotations | grep -c '^::warning title=Witnyx evidence::acme/app has no release with the tag v1.2.0-rc.1 that this job can see.*a draft is enough.*contents: write')"
+check 'nothing is uploaded then' '' "$(uploaded)"
+a_release=down
+attach >/dev/null
+check 'any other failure to read the release is a warning with gh'"'"'s message' \
+  '::warning title=Witnyx evidence::The release v1.2.0-rc.1 could not be read, so nothing was attached: error connecting to api.github.com' \
+  "$(a_annotations)"
+check 'and nothing is uploaded' '' "$(uploaded)"
+a_release=
+
+a_ref_type=branch
+a_ref_name=main
+a_ref=refs/heads/main
+check 'a branch push: the step stays green' step=0 "$(attach)"
+check 'and a warning says that only a release or a tag push attaches' \
+  '::warning title=Witnyx evidence::attach-to-release attaches files only on a release event or the push of a tag; this run is a push event for refs/heads/main, so nothing was attached.' \
+  "$(a_annotations)"
+check 'gh is not called then' 0 "$(gh_calls)"
+a_event=pull_request
+a_ref=refs/pull/7/merge
+attach >/dev/null
+check 'a pull request attaches nothing either' '0 1' "$(gh_calls) $(a_annotations | grep -c 'this run is a pull_request event')"
+a_event=release
+a_ref_type=tag
+a_ref_name=v9.9.9
+a_ref=refs/tags/v9.9.9
+
+a_result=error
+check 'a check that could not run: the step stays green' step=0 "$(attach)"
+check 'and nothing is attached, with no call to gh' '0 1' "$(gh_calls) $(a_annotations | grep -c 'The check could not run')"
+a_result=fail
+attach >/dev/null
+check 'a failing check is evidence too, and is attached' 1 "$(uploaded | grep -c ' witnyx-report.json ')"
+a_result=pass
+
+a_sbom=sub/app.cdx.json
+a_report=api.json
+attach >/dev/null
+check 'the files keep the names baseline reads: the SBOM'"'"'s and report-file'"'"'s, and the HTML report follows report-file' \
+  "release upload --repo acme/app --clobber -- v1.2.0 sub/app.cdx.json api.json $evidence/api.html" "$(uploaded)"
+check 'attached holds the asset names' 'attached=app.cdx.json api.json api.html' "$(grep '^attached=' "$work/aws.output")"
+a_sbom=
+a_report=witnyx-report.json
+
+a_witnyx=v0.1.0
+attach >/dev/null
+check 'Witnyx 0.1.0: no HTML report, with a warning' 1 \
+  "$(a_annotations | grep -c '^::warning title=Witnyx evidence::Witnyx 0.1.0 writes no HTML report (0.2.0 and later do)')"
+check 'the SBOM and the report are still attached' "release upload --repo acme/app --clobber -- v1.2.0 bom.json witnyx-report.json" \
+  "$(uploaded)"
+a_witnyx=v0.2.0
+a_config=$approved
+a_author='Example Corp PSIRT'
+attach >/dev/null
+check 'Witnyx 0.2.0 with an approved entry: no OpenVEX document, with a warning' 1 \
+  "$(a_annotations | grep -c 'Witnyx 0.2.0 has no witnyx vex export (0.3.0 and later have it)')"
+check 'vex export does not run then, and the HTML report is the last file attached' 'no 1' \
+  "$(test -e "$work/vex.args" && echo yes || echo no) $(uploaded | grep -c 'witnyx-report.html$')"
+a_config=$pending
+attach >/dev/null
+check 'Witnyx 0.2.0 without an approved entry says nothing about OpenVEX' '' "$(a_annotations)"
+a_witnyx=v0.3.1
+attach >/dev/null
+check 'no approved entry (one in a comment only): vex export does not run, nothing is said' 'no ' \
+  "$(test -e "$work/vex.args" && echo yes || echo no) $(a_annotations)"
+a_config="${pending//approvedBy:/approvedBy: \"\"}"
+a_author=
+attach >/dev/null
+check 'approvedBy: "" is no approval' 'no ' "$(test -e "$work/vex.args" && echo yes || echo no) $(a_annotations)"
+a_config="${pending//approvedBy:/approvedBy: null # until someone reads it}"
+attach >/dev/null
+check 'nor is approvedBy: null' 'no ' "$(test -e "$work/vex.args" && echo yes || echo no) $(a_annotations)"
+a_author='Example Corp PSIRT'
+
+a_config=$approved
+check 'an approved entry: the step stays green' step=0 "$(attach)"
+check 'vex export gets the author, the SBOM and the output' \
+  "vex export --no-agent --author Example Corp PSIRT --sbom bom.json --output $evidence/witnyx-report.openvex.json" \
+  "$(paste -sd' ' - < "$work/vex.args")"
+check 'the OpenVEX document is the fourth file, named after report-file' \
+  "release upload --repo acme/app --clobber -- v1.2.0 bom.json witnyx-report.json $evidence/witnyx-report.html $evidence/witnyx-report.openvex.json" \
+  "$(uploaded)"
+check 'vex-file names it, for the artifact' "vex-file=$evidence/witnyx-report.openvex.json" "$(grep '^vex-file=' "$work/aws.output")"
+check 'the CLI'"'"'s lines reach the log with a prefix, so none is a workflow command' '1 0' \
+  "$(grep -c '^witnyx vex export: ::error::' "$work/aws.log") $(grep -c '^::error' "$work/aws.log")"
+check 'no annotation when all went well' '' "$(a_annotations)"
+
+a_vex=none
+attach >/dev/null
+check 'no approved entry applies: three files, and the log says so' \
+  "release upload --repo acme/app --clobber -- v1.2.0 bom.json witnyx-report.json $evidence/witnyx-report.html${nl}1" \
+  "$(uploaded; grep -c 'gets no OpenVEX document' "$work/aws.log")"
+check 'with no warning' '' "$(a_annotations)"
+a_vex=error
+check 'vex export fails: the step stays green' step=0 "$(attach)"
+check 'and a warning carries its error' 1 \
+  "$(a_annotations | grep -c 'witnyx vex export could not make the OpenVEX document (exit code 2).*WX-CONFIG: The SBOM names no package URL')"
+check 'the other three files are attached' 1 "$(uploaded | grep -c 'witnyx-report.html$')"
+a_vex='write'
+
+a_author=
+attach >/dev/null
+check 'an approved entry without vex-author: a warning that names the input' 1 \
+  "$(a_annotations | grep -c 'set the input vex-author to the person or organisation that speaks for the product')"
+check 'vex export does not run then, and three files are attached' 'no 1' \
+  "$(test -e "$work/vex.args" && echo yes || echo no) $(uploaded | grep -c 'witnyx-report.html$')"
+a_author='Example Corp PSIRT'
+
+a_config_file=ci/witnyx.yml
+a_args='--strict --config ci/witnyx.yml'
+attach >/dev/null
+check 'the --config of args reaches vex export' "--config${nl}ci/witnyx.yml" "$(tail -n 2 "$work/vex.args")"
+a_args='--config=ci/witnyx.yml --strict'
+attach >/dev/null
+check 'so does --config=FILE' "--config${nl}ci/witnyx.yml" "$(tail -n 2 "$work/vex.args")"
+a_args=
+attach >/dev/null
+check 'without it, .witnyx.yml alone counts, and ci/witnyx.yml is not read' no \
+  "$(test -e "$work/vex.args" && echo yes || echo no)"
+a_config_file=.witnyx.yml
+a_config=
+
+a_upload=deny
+a_config=$approved
+check 'a refused upload: the step stays green' step=0 "$(attach)"
+check 'and a warning names contents: write' \
+  '::warning title=Witnyx evidence::The files could not be attached to the release v1.2.0: the job needs the permission contents: write.' \
+  "$(a_annotations)"
+check 'attached stays empty' '' "$(grep '^attached=' "$work/aws.output")"
+check 'but vex-file names the OpenVEX document, so that the report artifact keeps it' \
+  "vex-file=$evidence/witnyx-report.openvex.json" "$(cat "$work/aws.output")"
+a_config=
+a_upload=locked
+a_immutable=true
+attach >/dev/null
+check 'an immutable release: a warning says to attach while it is a draft, on the tag push' 1 \
+  "$(a_annotations | grep -c 'The release v1.2.0 is immutable.*create the release as a draft, run this Action, then publish it')"
+a_upload=reset
+a_immutable=
+attach >/dev/null
+check 'another failed upload, with a gh too old for isImmutable: gh'"'"'s message' \
+  '::warning title=Witnyx evidence::The files could not all be attached to the release v1.2.0: connection reset by peer' \
+  "$(a_annotations)"
+a_upload=
+a_immutable=false
+
+a_sbom='a#b.json'
+attach >/dev/null
+check 'a path with # is not attached, with a warning' 1 "$(a_annotations | grep -c 'a#b.json was not attached: gh release upload reads #')"
+check 'the other files are' "release upload --repo acme/app --clobber -- v1.2.0 witnyx-report.json $evidence/witnyx-report.html" \
+  "$(uploaded)"
+a_sbom=
+
+a_input=yes
+check 'attach-to-release takes only true or false' "step=0 0 1" \
+  "$(attach) $(gh_calls) $(a_annotations | grep -c "attach-to-release must be true or false, not 'yes'")"
+a_input=true
+a_report="witnyx-report.json${nl}attached=x"
+check 'a line break in report-file: the step stays green' step=0 "$(attach 2>/dev/null)"
+check 'and a warning, with no call to gh and no output' \
+  "::warning title=Witnyx evidence::The inputs sbom and report-file must be one line each; nothing was attached.${nl}0 0" \
+  "$(a_annotations; echo "$(gh_calls) $(wc -l < "$work/aws.output" | tr -d ' ')")"
+a_report=witnyx-report.json
 
 if [ "$failures" -gt 0 ]; then
   echo "run-tests: $failures failed"

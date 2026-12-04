@@ -1,13 +1,16 @@
 # Runs the Action from this commit on Linux, macOS and Windows against the latest Witnyx release and the live
 # sources: a fixture with log4j-core 2.14.1 must fail with an actively exploited finding, and a clean fixture must
 # pass. The first use installs cosign itself and the second finds it on the PATH; verify-signature true fails
-# either if the signature is not checked. It runs only in witnyx/check, not in forks; a scheduled run has no
-# repository in its event, so the repository's name is what is compared.
+# either if the signature is not checked. attach-to-release on the clean fixture must attach nothing, since no
+# run of those jobs is a release. On a rehearsal tag (v1.2.0-rc.1) only, the job release-evidence attaches the
+# evidence to a draft release of that tag and checks it. It runs only in witnyx/check, not in forks; a scheduled
+# run has no repository in its event, so the repository's name is what is compared.
 name: Self-test
 
 on:
   push:
     branches: [main]
+    tags: ['v*-rc.*']
   pull_request:
   schedule:
     - cron: '41 5 * * 1'
@@ -18,7 +21,7 @@ permissions:
 
 jobs:
   action:
-    if: ${{ github.repository == 'witnyx/check' }}
+    if: ${{ github.repository == 'witnyx/check' && github.ref_type != 'tag' }}
     name: action (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -51,6 +54,7 @@ jobs:
           artifact-name: report-clean-${{ matrix.os }}
           report-file: clean.json
           sarif-file: clean.sarif
+          attach-to-release: 'true'
       - name: Compare the outputs with what each SBOM must give
         shell: bash
         env:
@@ -59,16 +63,18 @@ jobs:
           VULNERABLE_EXPLOITED: ${{ steps.vulnerable.outputs.exploited-count }}
           CLEAN_RESULT: ${{ steps.clean.outputs.result }}
           CLEAN_CODE: ${{ steps.clean.outputs.exit-code }}
+          CLEAN_ATTACHED: ${{ steps.clean.outputs.attached }}
         run: |
           test "$VULNERABLE_RESULT" = fail
           test "$VULNERABLE_CODE" = 1
           test "$VULNERABLE_EXPLOITED" -ge 1
           test "$CLEAN_RESULT" = pass
           test "$CLEAN_CODE" = 0
+          test -z "$CLEAN_ATTACHED"
           test -s vulnerable.sarif
 
   sarif-upload:
-    if: ${{ github.repository == 'witnyx/check' }}
+    if: ${{ github.repository == 'witnyx/check' && github.ref_type != 'tag' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -82,3 +88,67 @@ jobs:
         uses: ./
         with:
           sbom: test/fixtures/clean.cdx.json
+
+  # A pushed rehearsal tag only: make a draft release of it, attach the evidence of the log4j fixture with one
+  # approved entry, check the draft's files and the OpenVEX document, and delete the draft. A normal release tag
+  # never runs it, so the Action's releases carry no fixture files. The tag stays for the owner to delete.
+  release-evidence:
+    if: ${{ github.repository == 'witnyx/check' && github.event_name == 'push' && github.ref_type == 'tag' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # create, fill and delete the draft release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Approved today and expiring in 11 months, so the entry is always valid (config v1 allows 12 months at most).
+      - name: Write a config that approves one entry
+        run: |
+          cat > "$RUNNER_TEMP/witnyx-approved.yml" <<EOF
+          version: 1
+          notAffected:
+            - id: CVE-2021-44228
+              component: pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1
+              justification: vulnerable_code_not_in_execute_path
+              note: A fixture of the witnyx/check self-test, not an assessment.
+              assessedBy: witnyx/check self-test
+              approvedBy: Witnyx self-test <hello@witnyx.dev>
+              approvedOn: $(date -u +%Y-%m-%d)
+              expires: $(date -u -d '+11 months' +%Y-%m-%d)
+          EOF
+      - name: Make a draft release of the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag \
+            --title "$TAG (self-test)" --notes "Made by the self-test's release-evidence job, which deletes it."
+      - name: Attach the evidence of the log4j fixture
+        id: attach
+        uses: ./
+        with:
+          sbom: test/fixtures/log4j-2.14.1.cdx.json
+          fail-on: none
+          args: --config ${{ runner.temp }}/witnyx-approved.yml
+          upload-sarif: 'false'
+          keep-report: 'false'
+          attach-to-release: 'true'
+          vex-author: Witnyx self-test
+      - name: The draft has the four files, and the OpenVEX document the approved entry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          ATTACHED: ${{ steps.attach.outputs.attached }}
+        run: |
+          test "$ATTACHED" = 'log4j-2.14.1.cdx.json witnyx-report.json witnyx-report.html witnyx-report.openvex.json'
+          names=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '[.assets[].name] | sort | join(" ")')
+          test "$names" = 'log4j-2.14.1.cdx.json witnyx-report.html witnyx-report.json witnyx-report.openvex.json'
+          jq -e '.author == "Witnyx self-test" and ([.statements[].vulnerability.name] == ["CVE-2021-44228"])' \
+            "$RUNNER_TEMP/witnyx-evidence/witnyx-report.openvex.json"
+      - name: Delete the draft
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes

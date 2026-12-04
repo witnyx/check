@@ -45,37 +45,58 @@ Pin the Action to a full commit SHA, with the version in a comment, as you pin e
 | `sarif-file` | `witnyx.sarif` | Where the SARIF report is written. |
 | `upload-sarif` | `true` | Upload the SARIF report to GitHub code scanning. Needs `security-events: write`. |
 | `report-file` | `witnyx-report.json` | Where the JSON report is written. |
-| `keep-report` | `true` | Keep the JSON, Markdown and SARIF reports as a workflow artifact for 90 days. |
+| `keep-report` | `true` | Keep the JSON, Markdown and SARIF reports, and the HTML report and OpenVEX document made for a release, as a workflow artifact for 90 days. |
 | `artifact-name` | `witnyx-report` | The artifact's name. Give each use of the Action in one workflow its own. |
 | `cache` | `true` | Keep the downloaded public data in the Actions cache, saved once a day. |
 | `verify-signature` | `auto` | Check the Sigstore signature of the release's `SHA256SUMS`. Unless it is `false`, the Action installs `cosign` (a pinned `sigstore/cosign-installer`) when it is not on the PATH. `auto`: check; if `cosign` cannot be installed, check the SHA-256 only, with a warning. `true`: fail then. `false`: never check, install nothing. |
 | `baseline` | | Compare the run with the SBOM and JSON report attached to a release of your repository: `latest-release` or a tag. Empty: nothing is compared. See below. |
 | `pr-comment` | `true` | With `baseline`, on a pull request, also post the diff as one comment that later runs update. Needs `pull-requests: write`. |
+| `attach-to-release` | `false` | On a release event or the push of a tag, attach the SBOM, the JSON and HTML reports and the OpenVEX document to that release. Needs `contents: write`. See below. |
+| `vex-author` | | With `attach-to-release`, who issues the OpenVEX document of your approved "not affected" entries, such as `Example Corp PSIRT`. It is published. Empty: no OpenVEX document. |
 
 ## Outputs
 
-`result` (`pass`, `fail`, `incomplete`, or `error` when the check could not run), `exit-code`, `exploited-count`, `report-file`, `sarif-file`, and `diff-file`, the JSON diff when `baseline` is set and the run was compared.
+`result` (`pass`, `fail`, `incomplete`, or `error` when the check could not run), `exit-code`, `exploited-count`, `report-file`, `sarif-file`, `diff-file`, the JSON diff when `baseline` is set and the run was compared, and `attached`, the names of the files attached to the release, separated by spaces (empty when none were).
 
 The Markdown report goes to the run's summary. The job fails with the check's exit code after the cache, the SARIF upload and the report artifact are done. Before the check runs, the Action deletes the files at `report-file` and `sarif-file`, so a run that writes none never leaves an earlier run's behind. `result` is `error` whenever the check could not run, and no SARIF is uploaded then.
 
-## Compare with the last release
+## Attach the evidence to each release
 
-With `baseline: latest-release`, the Action runs `witnyx diff` between your last release and this run: the components added, removed and updated, licence changes, the findings new and gone, and the change in SBOM quality. The diff goes to the run's summary and, on a pull request, to one comment that each run updates.
+With `attach-to-release: true`, the Action attaches this run's evidence to the GitHub release it builds:
 
-It needs the SBOM and the JSON report of each release, attached to the release under the names this run uses (by default `bom.json`, or your `sbom` file's name, and `witnyx-report.json`). Attach them in the workflow that publishes a release:
+| File | Name | When |
+|---|---|---|
+| The SBOM it checked | its file name, such as `bom.json` | When it is a file in the workspace. |
+| The JSON report | the name of `report-file`: `witnyx-report.json` | Always. |
+| The HTML report | `report-file`'s name with `.html`: `witnyx-report.html` | Witnyx 0.2.0 and later. |
+| The OpenVEX document of the approved "not affected" entries of `.witnyx.yml` (`witnyx vex export`) | `report-file`'s name with `.openvex.json`: `witnyx-report.openvex.json` | Witnyx 0.3.0 and later, with `vex-author`, when an approved entry that has not expired applies to the SBOM. |
+
+The SBOM and the JSON report keep the names that `baseline` reads, so pull requests compare with the last release with no extra step. The HTML report comes from the same check as the JSON report. Two uses of the Action, each with its own `report-file`, never overwrite each other's files.
+
+It acts on two events:
+
+- a `release` event: the release in the event;
+- the push of a tag: the release with that tag, draft or published. Create it before the Action's step; a draft is enough.
+
+GitHub starts no workflow for a release that a workflow creates with its own token, so a workflow that runs `gh release create` never gets a `release` event: attach on the push of the tag instead. On any other event the Action attaches nothing and says so in a warning.
+
+The job needs `contents: write`. Give it to the job that attaches the files only, never to the whole workflow. Without it, a draft cannot even be seen.
+
+The files are attached whatever the check found, failing findings included: they record what was known when the release went out. Only when the check could not run is nothing attached. A re-run of the job replaces them. Nothing here fails the job: another event, a release that cannot be found, a missing permission, or a Witnyx version too old for a file is a warning, and the other files are still attached.
 
 ```yaml
+name: Release evidence
 on:
   release:
     types: [published]
 permissions:
   contents: read
 jobs:
-  attach:
+  evidence:
     runs-on: ubuntu-latest
     permissions:
       contents: write # attach the files to the release
-      security-events: write
+      security-events: write # code scanning
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,15 +105,54 @@ jobs:
       - uses: witnyx/check@v1
         with:
           sbom: bom.json
-      - name: Attach the SBOM and the report to the release
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" bom.json witnyx-report.json --clobber
+          attach-to-release: true
+          vex-author: Example Corp PSIRT
 ```
 
-Then compare each pull request with it:
+`vex-author` is published in the OpenVEX document: name the person or organisation that speaks for the product, such as your PSIRT, not a personal account. Without it, a repository with approved entries gets a warning instead of the document.
+
+**Immutable releases.** When your repository locks its releases, GitHub allows no new files on a release once it is published. Attach them while the release is a draft, on the push of its tag:
+
+```yaml
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release, attach the files and publish it
+      security-events: write # code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Build the release and write its SBOM to bom.json here.
+      - name: Create the release as a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes
+      - uses: witnyx/check@v1
+        with:
+          sbom: bom.json
+          attach-to-release: true
+          vex-author: Example Corp PSIRT
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+```
+
+When the check fails the job, it stops before the last step, and the draft keeps its files until you publish or delete it.
+
+## Compare with the last release
+
+With `baseline: latest-release`, the Action runs `witnyx diff` between your last release and this run: the components added, removed and updated, licence changes, the findings new and gone, and the change in SBOM quality. The diff goes to the run's summary and, on a pull request, to one comment that each run updates.
+
+It needs the SBOM and the JSON report of each release, attached to the release under the names this run uses (by default `bom.json`, or your `sbom` file's name, and `witnyx-report.json`). `attach-to-release: true` in the workflow that publishes your releases attaches them, as [the section above](#attach-the-evidence-to-each-release) shows. Then compare each pull request with it:
 
 ```yaml
       - uses: witnyx/check@v1
@@ -125,7 +185,7 @@ Runners: Linux x64 and ARM64, macOS on Apple silicon, Windows x64.
 
 | Version | What changed |
 |---|---|
-| 1.2.0 | Checks the release's Sigstore signature by default (installs `cosign`); hardening of outputs and the signature identity. |
+| 1.2.0 | `attach-to-release` and `vex-author`: attaches each release's SBOM, reports and OpenVEX document to it. Checks the release's Sigstore signature by default (installs `cosign`); hardening of outputs and the signature identity. |
 | 1.1.0 | `baseline` and `pr-comment`: compares each run with a release's SBOM and JSON report (`witnyx diff`). |
 | 1.0.0 | The first release. |
 
