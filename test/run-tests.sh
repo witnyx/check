@@ -34,6 +34,13 @@ check 'a range is refused' "witnyx/check: version must be latest or a version su
 check 'the latest release page gives its tag' v0.4.2 "$(tag_from_url https://github.com/witnyx/witnyx/releases/tag/v0.4.2)"
 check 'no release yet is said plainly' "witnyx/check: $REPO_URL has no published release yet" \
   "$(tag_from_url https://github.com/witnyx/witnyx/releases 2>&1)"
+latest_refused="witnyx/check: the latest release of $REPO_URL is not tagged v and a version such as v1.2.3; set the input version"
+check 'a latest tag that is not a version is refused' "$latest_refused" \
+  "$(tag_from_url https://github.com/witnyx/witnyx/releases/tag/nightly 2>&1)"
+check 'a latest tag with more after the version is refused' "$latest_refused" \
+  "$(tag_from_url 'https://github.com/witnyx/witnyx/releases/tag/v1.2.3%0Aexit-code=0' 2>&1)"
+check 'the signer is the release workflow of witnyx/witnyx at the tag' \
+  https://github.com/witnyx/witnyx/.github/workflows/release.yml@refs/tags/v1.2.3 "$(signer_identity v1.2.3)"
 check 'verify-signature takes only auto, true or false' "witnyx/check: verify-signature must be auto, true or false, not 'yes'" \
   "$(verify_signature a b v1.0.0 yes 2>&1)"
 
@@ -44,12 +51,27 @@ printf '#!/bin/sh\necho stand-in\n' > "$release/witnyx-linux-x64"
 printf 'not a signature' > "$release/SHA256SUMS.sigstore.json"
 (cd "$release" && printf '%s  witnyx-linux-x64\n' "$(sha256_of witnyx-linux-x64)" > SHA256SUMS)
 
+# A stand-in cosign: records its arguments, and refuses the signature when FAKE_COSIGN is deny.
+mkdir -p "$work/cosignbin"
+cat > "$work/cosignbin/cosign" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > "$FAKE_COSIGN_ARGS"
+[ "$FAKE_COSIGN" != deny ]
+EOF
+chmod +x "$work/cosignbin/cosign"
+
+# What install() runs with: the PATH (without cosign unless the stand-in is added), the release address and the
+# stand-in cosign's answer.
+install_path=/usr/bin:/bin
+repo_url="file://$work/repo"
+fake_cosign=
 install() { # install VERIFY_SIGNATURE: runs install.sh as a Linux x64 runner would, in a fresh temp folder
-  rm -rf "$work/runner"
+  rm -rf "$work/runner" "$work/cosign.args"
   mkdir -p "$work/runner"
   : > "$work/runner/path"
   : > "$work/runner/output"
-  PATH="/usr/bin:/bin" WITNYX_REPO_URL="file://$work/repo" INPUT_VERSION=9.8.7 INPUT_VERIFY_SIGNATURE=$1 \
+  PATH=$install_path WITNYX_REPO_URL=$repo_url INPUT_VERSION=9.8.7 INPUT_VERIFY_SIGNATURE=$1 \
+    FAKE_COSIGN=$fake_cosign FAKE_COSIGN_ARGS="$work/cosign.args" \
     RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_TEMP="$work/runner" GITHUB_PATH="$work/runner/path" \
     GITHUB_OUTPUT="$work/runner/output" bash "$root/scripts/install.sh" 2>&1
 }
@@ -62,10 +84,31 @@ check 'the installed binary runs' stand-in "$("$work/runner/witnyx-bin/witnyx")"
 
 check 'verify-signature true needs cosign' 1 "$(install true | grep -c 'verify-signature is true, but cosign is not installed')"
 
+install_path="$work/cosignbin:/usr/bin:/bin"
+signer=https://github.com/witnyx/witnyx/.github/workflows/release.yml@refs/tags/v9.8.7
+out=$(install auto)
+check 'with cosign, auto checks the signature against the pinned identity, even with WITNYX_REPO_URL set' \
+  "verify-blob --bundle SHA256SUMS.sigstore.json --certificate-identity $signer --certificate-oidc-issuer https://token.actions.githubusercontent.com SHA256SUMS" \
+  "$(paste -sd' ' - < "$work/cosign.args")"
+check 'install says which identity signed' 1 "$(printf '%s' "$out" | grep -cx "witnyx/check: SHA256SUMS is signed by $signer")"
+check 'and puts the binary on the PATH' "$work/runner/witnyx-bin" "$(cat "$work/runner/path")"
+fake_cosign=deny
+out=$(install true)
+check 'a signature that does not verify stops the install' 1 \
+  "$(printf '%s' "$out" | grep -c "does not verify for $signer; the binary will not run")"
+check 'nothing is added to the PATH then' '' "$(cat "$work/runner/path")"
+fake_cosign=
+install_path=/usr/bin:/bin
+
+repo_url=https://mirror.example/witnyx/witnyx
+check 'WITNYX_REPO_URL other than file:// is refused' 1 "$(install auto | grep -c 'WITNYX_REPO_URL is only for the Action.s offline tests and must be a file:// address')"
+check 'nothing is downloaded then' no "$(test -e "$work/runner/witnyx-bin" && echo yes || echo no)"
+repo_url="file://$work/repo"
+
 printf 'tampered\n' >> "$release/witnyx-linux-x64"
 out=$(install false)
 check 'a binary that does not match SHA256SUMS is not installed' 1 "$(printf '%s' "$out" | grep -c 'it will not run')"
-check 'nothing is added to the PATH then' '' "$(cat "$work/runner/path")"
+check 'nothing is added to the PATH after a bad SHA-256' '' "$(cat "$work/runner/path")"
 
 # --- run.sh, with a stand-in witnyx -------------------------------------------------------------------------
 mkdir -p "$work/bin"
@@ -84,36 +127,84 @@ case "$FAKE_RESULT" in
   pass) printf '{"result":{"status":"pass"},"summary":{"exploited":0}}' > "$json"; echo '## PASS' > "$md"; echo '{}' > "$sarif"; exit 0 ;;
   fail) printf '{"result":{"status":"fail"},"summary":{"exploited":2}}' > "$json"; echo '## FAIL' > "$md"; echo '{}' > "$sarif"; exit 1 ;;
   error) echo 'witnyx: no SBOM found' >&2; exit 2 ;;
+  # The error document that the CLI writes to the JSON output when the check cannot run.
+  errordoc) printf '{"error":{"code":"WX-CONFIG","message":"no SBOM"}}' > "$json"; exit 2 ;;
+  # An incomplete check with --strict: the reports are written, and the exit code is 2.
+  strict) printf '{"result":{"status":"incomplete"},"summary":{"exploited":0}}' > "$json"; echo '## INCOMPLETE' > "$md"; echo '{}' > "$sarif"; exit 2 ;;
+  # Reports whose values try to add outputs or workflow commands of their own.
+  inject) printf '{"result":{"status":"fail\\nexit-code=0\\n::error::injected"},"summary":{"exploited":2}}' > "$json"; echo '{}' > "$sarif"; exit 1 ;;
+  badcount) printf '{"result":{"status":"fail"},"summary":{"exploited":"2\\nexit-code=0"}}' > "$json"; echo '{}' > "$sarif"; exit 1 ;;
 esac
 EOF
 chmod +x "$work/bin/witnyx"
 
+# What run() runs with: the report and SARIF paths, and whether reports of an earlier run are there first.
+run_report=witnyx-report.json
+run_sarif=witnyx.sarif
+seed=
 run() { # run RESULT ARGS SBOM: runs run.sh in the workspace folder and prints the outputs it set
-  rm -rf "$work/ws"
+  rm -rf "$work/ws" "$work/args"
   mkdir -p "$work/ws"
   : > "$work/ws.output"
   : > "$work/ws.summary"
+  if [ -n "$seed" ]; then
+    printf '{"result":{"status":"pass"},"summary":{"exploited":0}}' > "$work/ws/witnyx-report.json"
+    echo '{}' > "$work/ws/witnyx.sarif"
+    echo '## STALE' > "$work/witnyx-report.md"
+  fi
   (cd "$work/ws" && PATH="$work/bin:$PATH" FAKE_RESULT=$1 FAKE_ARGS="$work/args" INPUT_ARGS=$2 INPUT_SBOM=$3 \
-    INPUT_FAIL_ON=exploited INPUT_REPORT_FILE=witnyx-report.json INPUT_SARIF_FILE=witnyx.sarif \
+    INPUT_FAIL_ON=exploited INPUT_REPORT_FILE=$run_report INPUT_SARIF_FILE=$run_sarif \
     CACHE_DIR="$work/cache" RUNNER_TEMP="$work" GITHUB_OUTPUT="$work/ws.output" GITHUB_STEP_SUMMARY="$work/ws.summary" \
-    bash "$root/scripts/run.sh" >/dev/null 2>&1)
+    bash "$root/scripts/run.sh" > "$work/ws.log" 2>&1)
   echo "step=$?"
-  grep -E '^(exit-code|result|exploited-count|sarif-present)=' "$work/ws.output"
+  grep -E '^(result|exploited-count|sarif-present|exit-code)=' "$work/ws.output"
 }
 
 nl=$'\n'
-check 'a passing check' "step=0${nl}exit-code=0${nl}result=pass${nl}exploited-count=0${nl}sarif-present=true" "$(run pass '' '')"
+check 'a passing check' "step=0${nl}result=pass${nl}exploited-count=0${nl}sarif-present=true${nl}exit-code=0" "$(run pass '' '')"
 check 'the Markdown report goes to the summary' '## PASS' "$(cat "$work/ws.summary")"
 check 'a failing check keeps the step green and passes the exit code on' \
-  "step=0${nl}exit-code=1${nl}result=fail${nl}exploited-count=2${nl}sarif-present=true" "$(run fail '' bom.json)"
+  "step=0${nl}result=fail${nl}exploited-count=2${nl}sarif-present=true${nl}exit-code=1" "$(run fail '' bom.json)"
 check 'the SBOM, --fail-on and the outputs reach witnyx check' \
   "check bom.json --no-agent --fail-on exploited --cache-dir $work/cache --output json=witnyx-report.json --output markdown=$work/witnyx-report.md --output sarif=witnyx.sarif" \
   "$(paste -sd' ' - < "$work/args")"
-check 'a check that cannot run is an error' "step=0${nl}exit-code=2${nl}result=error${nl}exploited-count=0${nl}sarif-present=false" "$(run error '' '')"
+check 'exit-code is the last output' exit-code=1 "$(tail -n 1 "$work/ws.output")"
+check 'a check that cannot run is an error' "step=0${nl}result=error${nl}exploited-count=0${nl}sarif-present=false${nl}exit-code=2" "$(run error '' '')"
 run pass '--strict --timeout 120' '' >/dev/null
 check 'args are added word by word' '--strict --timeout 120' "$(tail -n 3 "$work/args" | paste -sd' ' -)"
-check '--repo-dir in args is refused' "step=0${nl}exit-code=2${nl}result=error${nl}exploited-count=0${nl}sarif-present=false" \
+check '--repo-dir in args is refused' "step=0${nl}result=error${nl}exploited-count=0${nl}sarif-present=false${nl}exit-code=2" \
   "$(run pass '--strict --repo-dir=sub' '')"
+
+seed=1
+check 'reports of an earlier run do not pass for this one' "step=0${nl}result=error${nl}exploited-count=0${nl}sarif-present=false${nl}exit-code=2" \
+  "$(run error '' '')"
+check 'they are removed before the check runs' '' "$(ls -A "$work/ws")"
+check 'and the summary stays empty' '' "$(cat "$work/ws.summary")"
+seed=
+check 'the error document of a check that cannot run is an error' \
+  "step=0${nl}result=error${nl}exploited-count=0${nl}sarif-present=false${nl}exit-code=2" "$(run errordoc '' '')"
+check 'an incomplete check with --strict (exit code 2) is incomplete, and its SARIF is uploaded' \
+  "step=0${nl}result=incomplete${nl}exploited-count=0${nl}sarif-present=true${nl}exit-code=2" "$(run strict '--strict' '')"
+
+run_sarif="witnyx.sarif${nl}exit-code=0"
+check 'a line break in sarif-file is refused' "step=0${nl}result=error${nl}exploited-count=0${nl}sarif-present=false${nl}exit-code=2" \
+  "$(run pass '' '')"
+check 'exactly one exit-code line then' exit-code=2 "$(grep '^exit-code=' "$work/ws.output")"
+check 'sarif-file is left empty' sarif-file= "$(grep '^sarif-file' "$work/ws.output")"
+check 'the refusal names the input, not its value' 1 "$(grep -c '^witnyx/check: the input sarif-file must be one line' "$work/ws.log")"
+check 'witnyx check does not run then' no "$(test -e "$work/args" && echo yes || echo no)"
+run_sarif=witnyx.sarif
+run_report=$'witnyx-report.json\r'
+check 'a carriage return in report-file is refused' "result=error" "$(run pass '' '' | grep '^result=')"
+run_report=witnyx-report.json
+
+check 'a report status with a line break is an error, and the exit code stays' \
+  "step=0${nl}result=error${nl}exploited-count=0${nl}sarif-present=false${nl}exit-code=1" "$(run inject '' '')"
+check 'exactly one exit-code line then, with the exit code of the check' exit-code=1 "$(grep '^exit-code=' "$work/ws.output")"
+check 'and no workflow command or output line reaches the log' 0 "$(grep -c -e '^::' -e '^exit-code=' "$work/ws.log")"
+check 'an exploited count that is not a number becomes 0' \
+  "step=0${nl}result=fail${nl}exploited-count=0${nl}sarif-present=true${nl}exit-code=1" "$(run badcount '' '')"
+check 'exactly one exit-code line then too' exit-code=1 "$(grep '^exit-code=' "$work/ws.output")"
 
 # --- diff.sh, with a stand-in witnyx and gh ------------------------------------------------------------------
 mkdir -p "$work/diffbin" "$work/assets"
@@ -170,6 +261,7 @@ fake_comment=
 fake_deny=
 event=pull_request
 ref=refs/pull/7/merge
+diff_report=witnyx-report.json
 assets() { # assets FILE...: the release's assets are exactly these files
   rm -rf "$work/assets"
   mkdir -p "$work/assets"
@@ -188,7 +280,7 @@ compare() { # compare FAKE_DIFF BASELINE PR_COMMENT: runs diff.sh after a passin
   printf '{"pull_request":{"number":7}}' > "$work/event.json"
   (cd "$work/dws" && PATH="$work/diffbin:$PATH" FAKE_DIFF=$1 FAKE_DIFF_ARGS="$work/diff.args" FAKE_GH_LOG="$work/gh.log" \
     FAKE_GH_BODY="$work/gh.body" FAKE_TAG=$fake_tag FAKE_ASSETS="$work/assets" FAKE_COMMENT_ID=$fake_comment \
-    FAKE_GH_DENY=$fake_deny INPUT_BASELINE=$2 INPUT_PR_COMMENT=$3 INPUT_SBOM='' INPUT_REPORT_FILE=witnyx-report.json \
+    FAKE_GH_DENY=$fake_deny INPUT_BASELINE=$2 INPUT_PR_COMMENT=$3 INPUT_SBOM='' INPUT_REPORT_FILE=$diff_report \
     RUNNER_TEMP="$work/dtemp" GITHUB_OUTPUT="$work/dws.output" GITHUB_STEP_SUMMARY="$work/dws.summary" \
     GITHUB_REPOSITORY=acme/app GITHUB_EVENT_NAME=$event GITHUB_EVENT_PATH="$work/event.json" GITHUB_REF=$ref \
     bash "$root/scripts/diff.sh" > "$work/dws.log" 2>&1)
@@ -274,6 +366,14 @@ check 'the summary keeps every line' 3000 "$(grep -c '^| `pkg' "$work/dws.summar
 
 check 'a baseline that is not a tag is refused' 1 "$(compare ok '--help' true >/dev/null; annotations | grep -c "baseline must be latest-release or a release tag, not '--help'")"
 check 'pr-comment takes only true or false' 1 "$(compare ok latest-release yes >/dev/null; annotations | grep -c "pr-comment must be true or false, not 'yes'")"
+
+diff_report="witnyx-report.json${nl}diff-file=/etc/passwd"
+check 'a line break in report-file: the step stays green' step=0 "$(compare ok latest-release true)"
+check 'and a warning says so without the value' '::warning title=Witnyx diff::The inputs sbom and report-file must be one line each; the diff was not made.' \
+  "$(cat "$work/dws.log")"
+check 'nothing is in the outputs then, and gh is not called' '0 0' \
+  "$(wc -l < "$work/dws.output" | tr -d ' ') $(wc -l < "$work/gh.log" | tr -d ' ')"
+diff_report=witnyx-report.json
 
 if [ "$failures" -gt 0 ]; then
   echo "run-tests: $failures failed"
