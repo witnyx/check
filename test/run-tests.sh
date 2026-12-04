@@ -60,10 +60,11 @@ printf '%s\n' "$@" > "$FAKE_COSIGN_ARGS"
 EOF
 chmod +x "$work/cosignbin/cosign"
 
-# What install() runs with: the PATH (without cosign unless the stand-in is added), the release address and the
-# stand-in cosign's answer.
+# What install() runs with: the PATH (without cosign unless the stand-in is added), the release address, the outcome
+# of the Action's cosign-installer step, and the stand-in cosign's answer.
 install_path=/usr/bin:/bin
 repo_url="file://$work/repo"
+cosign_install=
 fake_cosign=
 install() { # install VERIFY_SIGNATURE: runs install.sh as a Linux x64 runner would, in a fresh temp folder
   rm -rf "$work/runner" "$work/cosign.args"
@@ -71,18 +72,28 @@ install() { # install VERIFY_SIGNATURE: runs install.sh as a Linux x64 runner wo
   : > "$work/runner/path"
   : > "$work/runner/output"
   PATH=$install_path WITNYX_REPO_URL=$repo_url INPUT_VERSION=9.8.7 INPUT_VERIFY_SIGNATURE=$1 \
-    FAKE_COSIGN=$fake_cosign FAKE_COSIGN_ARGS="$work/cosign.args" \
+    COSIGN_INSTALL=$cosign_install FAKE_COSIGN=$fake_cosign FAKE_COSIGN_ARGS="$work/cosign.args" \
     RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_TEMP="$work/runner" GITHUB_PATH="$work/runner/path" \
     GITHUB_OUTPUT="$work/runner/output" bash "$root/scripts/install.sh" 2>&1
 }
 
 out=$(install auto)
 check 'install checks the SHA-256 and puts the binary on the PATH' "$work/runner/witnyx-bin" "$(cat "$work/runner/path")"
-check 'install says that cosign is missing in auto mode' 1 "$(printf '%s' "$out" | grep -c 'cosign is not installed, so only the SHA-256 is checked')"
+check 'install warns that cosign is missing in auto mode' 1 \
+  "$(printf '%s' "$out" | grep -c '^::warning title=Witnyx::cosign is not installed, so only the SHA-256 of the Witnyx binary is checked')"
 check 'install names the tag in its output' tag=v9.8.7 "$(cat "$work/runner/output")"
 check 'the installed binary runs' stand-in "$("$work/runner/witnyx-bin/witnyx")"
 
 check 'verify-signature true needs cosign' 1 "$(install true | grep -c 'verify-signature is true, but cosign is not installed')"
+
+cosign_install=failure
+check 'a failed cosign install: auto warns and checks the SHA-256' 1 \
+  "$(install auto | grep -c '^::warning title=Witnyx::cosign could not be installed (the sigstore/cosign-installer step failed), so only the SHA-256')"
+check 'and the binary is on the PATH' "$work/runner/witnyx-bin" "$(cat "$work/runner/path")"
+check 'a failed cosign install: true fails' 1 \
+  "$(install true | grep -c 'verify-signature is true, but cosign could not be installed (the sigstore/cosign-installer step failed); the binary will not run')"
+check 'and nothing is added to the PATH' '' "$(cat "$work/runner/path")"
+cosign_install=
 
 install_path="$work/cosignbin:/usr/bin:/bin"
 signer=https://github.com/witnyx/witnyx/.github/workflows/release.yml@refs/tags/v9.8.7

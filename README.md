@@ -48,7 +48,7 @@ Pin the Action to a full commit SHA, with the version in a comment, as you pin e
 | `keep-report` | `true` | Keep the JSON, Markdown and SARIF reports as a workflow artifact for 90 days. |
 | `artifact-name` | `witnyx-report` | The artifact's name. Give each use of the Action in one workflow its own. |
 | `cache` | `true` | Keep the downloaded public data in the Actions cache, saved once a day. |
-| `verify-signature` | `auto` | Check the Sigstore signature of the release's `SHA256SUMS`: `auto` when `cosign` is installed, `true` always (add `sigstore/cosign-installer` first), `false` never. |
+| `verify-signature` | `auto` | Check the Sigstore signature of the release's `SHA256SUMS`. Unless it is `false`, the Action installs `cosign` (a pinned `sigstore/cosign-installer`) when it is not on the PATH. `auto`: check; if `cosign` cannot be installed, check the SHA-256 only, with a warning. `true`: fail then. `false`: never check, install nothing. |
 | `baseline` | | Compare the run with the SBOM and JSON report attached to a release of your repository: `latest-release` or a tag. Empty: nothing is compared. See below. |
 | `pr-comment` | `true` | With `baseline`, on a pull request, also post the diff as one comment that later runs update. Needs `pull-requests: write`. |
 
@@ -56,7 +56,7 @@ Pin the Action to a full commit SHA, with the version in a comment, as you pin e
 
 `result` (`pass`, `fail`, `incomplete`, or `error` when the check could not run), `exit-code`, `exploited-count`, `report-file`, `sarif-file`, and `diff-file`, the JSON diff when `baseline` is set and the run was compared.
 
-The Markdown report goes to the run's summary. The job fails with the check's exit code after the cache, the SARIF upload and the report artifact are done.
+The Markdown report goes to the run's summary. The job fails with the check's exit code after the cache, the SARIF upload and the report artifact are done. Before the check runs, the Action deletes the files at `report-file` and `sarif-file`, so a run that writes none never leaves an earlier run's behind. `result` is `error` whenever the check could not run, and no SARIF is uploaded then.
 
 ## Compare with the last release
 
@@ -107,7 +107,7 @@ A finding in the diff is as it was when its report was written, so "new" means n
 
 ## What it checks before it runs anything
 
-It downloads the binary for the runner, `SHA256SUMS` and `SHA256SUMS.sigstore.json` from one Witnyx release. With `cosign` installed it verifies that `SHA256SUMS` was signed by the release workflow of `witnyx/witnyx` for that tag. It then compares the binary's SHA-256 with `SHA256SUMS`. If a check fails, nothing runs.
+It downloads the binary for the runner, `SHA256SUMS` and `SHA256SUMS.sigstore.json` from one Witnyx release. With `cosign`, which the Action installs unless `verify-signature` is `false`, it verifies that `SHA256SUMS` was signed by the release workflow of `witnyx/witnyx` for that tag (`https://github.com/witnyx/witnyx/.github/workflows/release.yml@refs/tags/<tag>`), and the log names that identity. It then compares the binary's SHA-256 with `SHA256SUMS`. If a check fails, nothing runs. Without the signature (`false`, or `auto` when `cosign` could not be installed, which a warning says), the SHA-256 shows only that the binary matches the `SHA256SUMS` downloaded with it, not who published them.
 
 Runners: Linux x64 and ARM64, macOS on Apple silicon, Windows x64.
 
@@ -118,6 +118,16 @@ Runners: Linux x64 and ARM64, macOS on Apple silicon, Windows x64.
 - **Private repositories.** Code scanning needs GitHub Code Security on a private repository. Without it, set `upload-sarif: false`.
 - **What leaves the runner.** The package names and versions of your SBOM go to OSV.dev. The public lists of CISA, ENISA and endoflife.date are downloaded. Nothing goes to Witnyx.
 - **The cache** holds only those public lists, never the state of `witnyx upload`.
+
+## Versions
+
+`witnyx/check@v1` follows the latest 1.x release.
+
+| Version | What changed |
+|---|---|
+| 1.2.0 | Checks the release's Sigstore signature by default (installs `cosign`); hardening of outputs and the signature identity. |
+| 1.1.0 | `baseline` and `pr-comment`: compares each run with a release's SBOM and JSON report (`witnyx diff`). |
+| 1.0.0 | The first release. |
 
 The full guide is at [docs.witnyx.dev](https://docs.witnyx.dev/ci/github-actions).
 

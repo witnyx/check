@@ -112,10 +112,11 @@ signer_identity() {
   echo "$WITNYX_REPO/.github/workflows/release.yml@refs/tags/$1"
 }
 
-# verify_signature SUMS BUNDLE TAG MODE: checks the Sigstore bundle of SUMS. MODE is the verify-signature input:
-# auto checks when cosign is on the PATH, true requires cosign, false skips the check.
+# verify_signature SUMS BUNDLE TAG MODE [INSTALL]: checks the Sigstore bundle of SUMS. MODE is the verify-signature
+# input: auto checks when cosign is on the PATH, true requires cosign, false skips the check. INSTALL is the outcome of
+# the Action's cosign-installer step (success, failure, skipped or empty), which only changes what is said.
 verify_signature() {
-  local sums=$1 bundle=$2 tag=$3 mode=$4 identity
+  local sums=$1 bundle=$2 tag=$3 mode=$4 install=${5:-} identity
   case "$mode" in
     false)
       echo "witnyx/check: the signature of SHA256SUMS is not checked (verify-signature: false)"
@@ -128,11 +129,13 @@ verify_signature() {
       ;;
   esac
   if ! command -v cosign >/dev/null 2>&1; then
+    local why="cosign is not installed"
+    if [ "$install" = failure ]; then why="cosign could not be installed (the sigstore/cosign-installer step failed)"; fi
     if [ "$mode" = true ]; then
-      echo "witnyx/check: verify-signature is true, but cosign is not installed; add sigstore/cosign-installer before this step" >&2
+      echo "witnyx/check: verify-signature is true, but $why; the binary will not run" >&2
       return 1
     fi
-    echo "witnyx/check: cosign is not installed, so only the SHA-256 is checked; add sigstore/cosign-installer to check the signature too"
+    echo "::warning title=Witnyx::$why, so only the SHA-256 of the Witnyx binary is checked, not the Sigstore signature of SHA256SUMS. Set verify-signature: true to fail instead."
     return 0
   fi
   identity=$(signer_identity "$tag")
