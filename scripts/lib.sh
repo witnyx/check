@@ -1,4 +1,4 @@
-# Functions shared by install.sh, run.sh and the tests of the Witnyx Action. Source it; it runs nothing.
+# Functions shared by the scripts of the Witnyx Action and their tests. Source it; it runs nothing.
 # shellcheck shell=bash
 
 # The CLI's repository. Its release workflow signs SHA256SUMS, and the signature is always checked against it.
@@ -25,6 +25,54 @@ one_line() {
   case "$1" in
     *$'\n'* | *$'\r'*) return 1 ;;
   esac
+}
+
+# annotation TITLE LEVEL MESSAGE: a notice or warning on the run's page, with the message escaped as a workflow
+# command so that it stays one annotation.
+annotation() {
+  local message=${3//'%'/'%25'}
+  message=${message//$'\r'/'%0D'}
+  message=${message//$'\n'/'%0A'}
+  echo "::$2 title=$1::$message"
+}
+
+# version_at_least TAG MIN: true when the Witnyx release TAG (v0.3.1, or v0.2.0-rc.1) is version MIN (0.2.0) or
+# later. Only the numbers count, so a pre-release counts as its version; a TAG that is no version is never enough.
+version_at_least() {
+  local have want i
+  [[ "$1" =~ ^v?${VERSION_RE}$ ]] || return 1
+  have=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+  [[ "$2" =~ ^v?${VERSION_RE}$ ]] || return 1
+  want=("${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}")
+  for i in 0 1 2; do
+    if ((have[i] != want[i])); then
+      ((have[i] > want[i]))
+      return
+    fi
+  done
+}
+
+# release_tag: the tag of the release that attach-to-release attaches to: the release of a release event, or the
+# tag of a tag push. Prints nothing on any other event.
+release_tag() {
+  case "${GITHUB_EVENT_NAME:-}" in
+    release) jq -r '.release.tag_name // empty' "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null ;;
+    push)
+      if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ -n "${GITHUB_REF_NAME:-}" ]; then
+        printf '%s\n' "$GITHUB_REF_NAME"
+      fi
+      ;;
+  esac
+}
+
+# evidence_stem REPORT_FILE: the name that the HTML report and the OpenVEX document attached to a release share:
+# report-file's file name without .json (witnyx-report by default), so that two uses of the Action with their own
+# report-file never overwrite each other's files.
+evidence_stem() {
+  local name
+  name=$(basename "$1")
+  name=${name%.json}
+  echo "${name:-witnyx-report}"
 }
 
 # asset_for OS ARCH: the release asset for a runner, from RUNNER_OS and RUNNER_ARCH.

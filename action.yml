@@ -28,7 +28,7 @@ inputs:
     description: Where the JSON report is written.
     default: witnyx-report.json
   keep-report:
-    description: Keep the JSON, Markdown and SARIF reports as a workflow artifact for 90 days.
+    description: Keep the JSON, Markdown and SARIF reports, and the HTML report and OpenVEX document made for a release, as a workflow artifact for 90 days.
     default: 'true'
   artifact-name:
     description: The name of that artifact. Give each use of the Action in one workflow its own name.
@@ -45,6 +45,12 @@ inputs:
   pr-comment:
     description: With baseline, on a pull request, also post the diff as one comment that later runs update (needs pull-requests write).
     default: 'true'
+  attach-to-release:
+    description: On a release event or the push of a tag, attach the SBOM, the JSON and HTML reports and, with vex-author and approved entries, the OpenVEX document to that release, draft or published (needs contents write). Other events attach nothing, with a warning.
+    default: 'false'
+  vex-author:
+    description: With attach-to-release, who issues the OpenVEX document of the approved "not affected" entries, for example "Example Corp PSIRT"; it is published. Empty, no OpenVEX document is attached.
+    default: ''
 
 outputs:
   result:
@@ -65,6 +71,9 @@ outputs:
   diff-file:
     description: The path of the JSON diff, when baseline is set and the run was compared with it. Empty otherwise.
     value: ${{ steps.diff.outputs.diff-file }}
+  attached:
+    description: The names of the files attached to the release, separated by spaces. Empty when none were.
+    value: ${{ steps.attach.outputs.attached }}
 
 runs:
   using: composite
@@ -124,6 +133,8 @@ runs:
         INPUT_ARGS: ${{ inputs.args }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
         INPUT_REPORT_FILE: ${{ inputs.report-file }}
+        INPUT_ATTACH_TO_RELEASE: ${{ inputs.attach-to-release }}
+        WITNYX_TAG: ${{ steps.install.outputs.tag }}
         CACHE_DIR: ${{ runner.temp }}/witnyx-cache
       run: bash "$GITHUB_ACTION_PATH/scripts/run.sh"
 
@@ -140,6 +151,24 @@ runs:
         INPUT_REPORT_FILE: ${{ inputs.report-file }}
         GH_TOKEN: ${{ github.token }}
       run: bash "$GITHUB_ACTION_PATH/scripts/diff.sh"
+
+    # Never fails the job either: another event, a release that cannot be found or a missing permission is a warning.
+    - name: Attach the evidence to the release
+      id: attach
+      if: ${{ !cancelled() && inputs.attach-to-release != 'false' && steps.run.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        INPUT_ATTACH_TO_RELEASE: ${{ inputs.attach-to-release }}
+        INPUT_VEX_AUTHOR: ${{ inputs.vex-author }}
+        INPUT_SBOM: ${{ inputs.sbom }}
+        INPUT_REPORT_FILE: ${{ inputs.report-file }}
+        INPUT_ARGS: ${{ inputs.args }}
+        WITNYX_TAG: ${{ steps.install.outputs.tag }}
+        CHECK_RESULT: ${{ steps.run.outputs.result }}
+        HTML_FILE: ${{ steps.run.outputs.html-file }}
+        GH_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/attach.sh"
 
     # Not after a check that could not run (exit code 2): its download may have stopped halfway.
     - name: Save the data cache
@@ -169,6 +198,8 @@ runs:
           ${{ steps.run.outputs.sarif-file }}
           ${{ steps.diff.outputs.diff-file }}
           ${{ steps.diff.outputs.diff-markdown-file }}
+          ${{ steps.run.outputs.html-file }}
+          ${{ steps.attach.outputs.vex-file }}
         if-no-files-found: ignore
         retention-days: 90
 

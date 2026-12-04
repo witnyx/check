@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Second step of the Witnyx Action: run witnyx check from the workspace root, add the Markdown report to the
-# run summary and set the outputs. It does not fail the step: the Action's last step ends the job with exit-code,
+# run summary and set the outputs. With attach-to-release, on a release or a tag push, the same check also writes
+# the HTML report for attach.sh. It does not fail the step: the Action's last step ends the job with exit-code,
 # after the cache, the SARIF upload and the report artifact.
 set -uo pipefail
 # shellcheck source=scripts/lib.sh
@@ -10,12 +11,16 @@ set -uo pipefail
 : "${GITHUB_OUTPUT:?}" "${GITHUB_STEP_SUMMARY:?}"
 
 markdown="$RUNNER_TEMP/witnyx-report.md"
+# The HTML report for the release, when this run attaches one (set below).
+html=
 
-# finish EXIT_CODE RESULT EXPLOITED [SARIF_OK]: says the result, sets the outputs and ends the step. Each value is
+# finish EXIT_CODE RESULT EXPLOITED [RAN]: says the result, sets the outputs and ends the step. Each value is
 # checked first, so that none can add a line of its own to $GITHUB_OUTPUT or the log; exit-code is written last, so
-# that it wins over any line that got in before it. SARIF_OK true lets sarif-present be true.
+# that it wins over any line that got in before it. RAN true (the check ran) lets sarif-present be true and
+# html-file name the HTML report.
 finish() {
   local code=$1 result=$2 exploited=$3 sarif_ok=${4:-false} report=$INPUT_REPORT_FILE sarif=$INPUT_SARIF_FILE present=false
+  local html_file=
   [[ "$code" =~ ^[0-9]+$ ]] || code=2
   case "$result" in
     pass | fail | incomplete | error) ;;
@@ -25,6 +30,7 @@ finish() {
   one_line "$report" || report=
   one_line "$sarif" || sarif=
   if [ "$sarif_ok" = true ] && [ -n "$sarif" ] && [ -s "$sarif" ]; then present=true; fi
+  if [ "$sarif_ok" = true ] && [ -n "$html" ] && [ -s "$html" ]; then html_file=$html; fi
   echo "witnyx/check: result $result, exit code $code, actively exploited: $exploited"
   {
     echo "result=$result"
@@ -33,6 +39,7 @@ finish() {
     echo "sarif-file=$sarif"
     echo "markdown-file=$markdown"
     echo "sarif-present=$present"
+    echo "html-file=$html_file"
     echo "exit-code=$code"
   } >> "$GITHUB_OUTPUT"
   exit 0
@@ -68,13 +75,21 @@ done
 sbom=()
 if [ -n "${INPUT_SBOM:-}" ]; then sbom=("$INPUT_SBOM"); fi
 
+outputs=(--output "json=$INPUT_REPORT_FILE" --output "markdown=$markdown" --output "sarif=$INPUT_SARIF_FILE")
+# The HTML report to attach to the release comes from this same check, not from a second run with its own lookups.
+# Witnyx writes it from 0.2.0 on; an older one refuses the format, so it is never asked (attach.sh says so).
+if [ "${INPUT_ATTACH_TO_RELEASE:-false}" = true ] && [ -n "$(release_tag)" ] && version_at_least "${WITNYX_TAG:-}" 0.2.0; then
+  html="$RUNNER_TEMP/witnyx-evidence/$(evidence_stem "$INPUT_REPORT_FILE").html"
+  mkdir -p "$RUNNER_TEMP/witnyx-evidence"
+  outputs+=(--output "html=$html")
+fi
+
 # The reports of an earlier run (an earlier use of the Action in this job, or files in the repository) must not pass
 # for this run's when it writes none.
-rm -f -- "$INPUT_REPORT_FILE" "$INPUT_SARIF_FILE" "$markdown"
+rm -f -- "$INPUT_REPORT_FILE" "$INPUT_SARIF_FILE" "$markdown" ${html:+"$html"}
 
 witnyx check "${sbom[@]+"${sbom[@]}"}" --no-agent --fail-on "$INPUT_FAIL_ON" --cache-dir "$CACHE_DIR" \
-  --output "json=$INPUT_REPORT_FILE" --output "markdown=$markdown" --output "sarif=$INPUT_SARIF_FILE" \
-  "${extra[@]+"${extra[@]}"}"
+  "${outputs[@]}" "${extra[@]+"${extra[@]}"}"
 code=$?
 
 if [ -s "$markdown" ]; then cat "$markdown" >> "$GITHUB_STEP_SUMMARY"; fi

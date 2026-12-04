@@ -19,13 +19,8 @@ dir="$RUNNER_TEMP/witnyx-baseline"
 markdown="$RUNNER_TEMP/witnyx-diff.md"
 json="$RUNNER_TEMP/witnyx-diff.json"
 
-# annotate LEVEL MESSAGE: a notice or warning on the run's page, with the message escaped as a workflow command.
-annotate() {
-  local message=${2//'%'/'%25'}
-  message=${message//$'\r'/'%0D'}
-  message=${message//$'\n'/'%0A'}
-  echo "::$1 title=Witnyx diff::$message"
-}
+# annotate LEVEL MESSAGE: a notice or warning on the run's page.
+annotate() { annotation "Witnyx diff" "$1" "$2"; }
 
 if [ -z "$INPUT_BASELINE" ]; then
   exit 0
@@ -108,7 +103,7 @@ for file in "$sbom" "$INPUT_REPORT_FILE"; do
   fi
 done
 if [ ${#old[@]} -eq 0 ]; then
-  annotate warning "Release $tag has no asset named ${names[*]}, so there is nothing to compare with. Attach the SBOM and the JSON report to each release, for example with: gh release upload <tag> ${names[*]}"
+  annotate warning "Release $tag has no asset named ${names[*]}, so there is nothing to compare with. Attach the SBOM and the JSON report to each release with attach-to-release: true in the workflow that publishes it, or with: gh release upload <tag> ${names[*]}"
   exit 0
 fi
 
