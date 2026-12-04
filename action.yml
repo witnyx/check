@@ -37,7 +37,7 @@ inputs:
     description: Keep the downloaded public data in the Actions cache, saved once a day.
     default: 'true'
   verify-signature:
-    description: Check the Sigstore signature of SHA256SUMS. auto checks when cosign is installed; true requires it.
+    description: Check the Sigstore signature of the release's SHA256SUMS; the Action installs cosign when it is not on the PATH. auto checks, or warns and checks the SHA-256 only if cosign cannot be installed; true fails then; false never checks and installs nothing.
     default: auto
   baseline:
     description: Compare the run with the SBOM and JSON report attached to a release of this repository, latest-release or a tag (witnyx diff). Empty, nothing is compared.
@@ -69,12 +69,32 @@ outputs:
 runs:
   using: composite
   steps:
+    # cosign checks the signature of the release's SHA256SUMS. A cosign already on the PATH is used as it is;
+    # otherwise the pinned installer adds one. If that fails, install.sh decides: auto warns, true fails.
+    - name: Look for cosign
+      id: cosign
+      if: inputs.verify-signature != 'false'
+      shell: bash
+      run: |
+        if command -v cosign >/dev/null 2>&1; then
+          echo "found=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "found=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install cosign
+      id: cosign-install
+      if: inputs.verify-signature != 'false' && steps.cosign.outputs.found == 'false'
+      continue-on-error: true
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
     - name: Install Witnyx
       id: install
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
         INPUT_VERIFY_SIGNATURE: ${{ inputs.verify-signature }}
+        COSIGN_INSTALL: ${{ steps.cosign-install.outcome }}
       run: bash "$GITHUB_ACTION_PATH/scripts/install.sh"
 
     - name: Name today's data cache

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# First step of the Witnyx Action: download the release binary for this runner, check its Sigstore-signed
-# SHA256SUMS and its SHA-256, and put it on the PATH. Nothing runs before both checks pass.
+# First step of the Witnyx Action after cosign: download the release binary for this runner and SHA256SUMS, check
+# the Sigstore signature of SHA256SUMS, then the binary's SHA-256 against it, and put the binary on the PATH. Nothing
+# here runs the binary, and it reaches the PATH only if every check made passes. The signature is not checked with
+# verify-signature false, or with auto when cosign could not be installed (a warning says so); the SHA-256 alone
+# shows only that the binary matches the SHA256SUMS downloaded with it, not who published them.
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -23,7 +26,7 @@ for file in "$asset" SHA256SUMS SHA256SUMS.sigstore.json; do
   fi
 done
 
-verify_signature SHA256SUMS SHA256SUMS.sigstore.json "$tag" "$INPUT_VERIFY_SIGNATURE"
+verify_signature SHA256SUMS SHA256SUMS.sigstore.json "$tag" "$INPUT_VERIFY_SIGNATURE" "${COSIGN_INSTALL:-}"
 verify_sum "$asset" SHA256SUMS
 
 if [ "$RUNNER_OS" = Windows ]; then

@@ -1,7 +1,8 @@
 # Runs the Action from this commit on Linux, macOS and Windows against the latest Witnyx release and the live
 # sources: a fixture with log4j-core 2.14.1 must fail with an actively exploited finding, and a clean fixture must
-# pass. It runs only in witnyx/check, not in forks; a scheduled run has no repository in its event, so the
-# repository's name is what is compared.
+# pass. The first use installs cosign itself and the second finds it on the PATH; verify-signature true fails
+# either if the signature is not checked. It runs only in witnyx/check, not in forks; a scheduled run has no
+# repository in its event, so the repository's name is what is compared.
 name: Self-test
 
 on:
@@ -29,7 +30,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: A vulnerable SBOM fails the check
         id: vulnerable
         continue-on-error: true
