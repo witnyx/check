@@ -49,12 +49,61 @@ Pin the Action to a full commit SHA, with the version in a comment, as you pin e
 | `artifact-name` | `witnyx-report` | The artifact's name. Give each use of the Action in one workflow its own. |
 | `cache` | `true` | Keep the downloaded public data in the Actions cache, saved once a day. |
 | `verify-signature` | `auto` | Check the Sigstore signature of the release's `SHA256SUMS`: `auto` when `cosign` is installed, `true` always (add `sigstore/cosign-installer` first), `false` never. |
+| `baseline` | | Compare the run with the SBOM and JSON report attached to a release of your repository: `latest-release` or a tag. Empty: nothing is compared. See below. |
+| `pr-comment` | `true` | With `baseline`, on a pull request, also post the diff as one comment that later runs update. Needs `pull-requests: write`. |
 
 ## Outputs
 
-`result` (`pass`, `fail`, `incomplete`, or `error` when the check could not run), `exit-code`, `exploited-count`, `report-file`, `sarif-file`.
+`result` (`pass`, `fail`, `incomplete`, or `error` when the check could not run), `exit-code`, `exploited-count`, `report-file`, `sarif-file`, and `diff-file`, the JSON diff when `baseline` is set and the run was compared.
 
 The Markdown report goes to the run's summary. The job fails with the check's exit code after the cache, the SARIF upload and the report artifact are done.
+
+## Compare with the last release
+
+With `baseline: latest-release`, the Action runs `witnyx diff` between your last release and this run: the components added, removed and updated, licence changes, the findings new and gone, and the change in SBOM quality. The diff goes to the run's summary and, on a pull request, to one comment that each run updates.
+
+It needs the SBOM and the JSON report of each release, attached to the release under the names this run uses (by default `bom.json`, or your `sbom` file's name, and `witnyx-report.json`). Attach them in the workflow that publishes a release:
+
+```yaml
+on:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # attach the files to the release
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Build the release and write its SBOM to bom.json here.
+      - uses: witnyx/check@v1
+        with:
+          sbom: bom.json
+      - name: Attach the SBOM and the report to the release
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" bom.json witnyx-report.json --clobber
+```
+
+Then compare each pull request with it:
+
+```yaml
+      - uses: witnyx/check@v1
+        with:
+          sbom: bom.json
+          baseline: latest-release
+```
+
+with `pull-requests: write` in the job's `permissions` for the comment. Pull requests from forks never get that permission; their diff stays in the run's summary. Nothing here fails the job: a release without the files, a Witnyx version without `diff`, or a comment that cannot be written is a warning.
+
+A finding in the diff is as it was when its report was written, so "new" means new since the release's report, not always caused by the pull request. A diff does not say whether a release is a substantial modification under the EU Cyber Resilience Act; that is a legal call.
 
 ## What it checks before it runs anything
 

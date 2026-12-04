@@ -115,6 +115,166 @@ check 'args are added word by word' '--strict --timeout 120' "$(tail -n 3 "$work
 check '--repo-dir in args is refused' "step=0${nl}exit-code=2${nl}result=error${nl}exploited-count=0${nl}sarif-present=false" \
   "$(run pass '--strict --repo-dir=sub' '')"
 
+# --- diff.sh, with a stand-in witnyx and gh ------------------------------------------------------------------
+mkdir -p "$work/diffbin" "$work/assets"
+cat > "$work/diffbin/witnyx" <<'EOF'
+#!/bin/sh
+# Stand-in for witnyx diff: FAKE_DIFF says how it answers; it records its arguments.
+[ "$1" = diff ] || exit 2
+if [ "$FAKE_DIFF" = old ]; then echo "Unmatched argument at index 0: 'diff'" >&2; exit 2; fi
+if [ "$2" = --help ]; then exit 0; fi
+printf '%s\n' "$@" > "$FAKE_DIFF_ARGS"
+for a in "$@"; do
+  case "$a" in
+    markdown=*) md=${a#markdown=} ;;
+    json=*) json=${a#json=} ;;
+  esac
+done
+case "$FAKE_DIFF" in
+  ok) printf '## Witnyx diff\n\n- **Components:** 1 added\n' > "$md"; printf '{"changed":true}' > "$json" ;;
+  long) awk 'BEGIN { for (i = 0; i < 3000; i++) print "| `pkg:npm/p" i "` | `1.0.0` | `MIT` |" }' > "$md"; printf '{"changed":true}' > "$json" ;;
+  error) echo 'error WX-CONFIG: Nothing to compare: the old side has only an SBOM and the new side only a report.' >&2; exit 2 ;;
+esac
+EOF
+cat > "$work/diffbin/gh" <<'EOF'
+#!/bin/sh
+# Stand-in for gh: logs each call and answers from FAKE_TAG, FAKE_ASSETS, FAKE_COMMENT_ID and FAKE_GH_DENY.
+echo "$*" >> "$FAKE_GH_LOG"
+case "$1 $2" in
+  'release view')
+    if [ -z "$FAKE_TAG" ]; then echo 'release not found' >&2; exit 1; fi
+    echo "$FAKE_TAG" ;;
+  'release download')
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --pattern) name=$2; shift ;;
+        --dir) dir=$2; shift ;;
+      esac
+      shift
+    done
+    if [ ! -f "$FAKE_ASSETS/$name" ]; then echo 'no assets match the file pattern' >&2; exit 1; fi
+    cp "$FAKE_ASSETS/$name" "$dir/$name" ;;
+  'api --paginate') echo "$FAKE_COMMENT_ID" ;;
+  'api --method')
+    if [ -n "$FAKE_GH_DENY" ]; then echo 'HTTP 403: Resource not accessible by integration' >&2; exit 1; fi
+    for a in "$@"; do
+      case "$a" in body=@*) cp "${a#body=@}" "$FAKE_GH_BODY" ;; esac
+    done ;;
+esac
+EOF
+chmod +x "$work/diffbin/witnyx" "$work/diffbin/gh"
+
+# What compare() runs with: the release's tag and assets, the comment found, a refused comment, the event and ref.
+fake_tag=v1.0.0
+fake_comment=
+fake_deny=
+event=pull_request
+ref=refs/pull/7/merge
+assets() { # assets FILE...: the release's assets are exactly these files
+  rm -rf "$work/assets"
+  mkdir -p "$work/assets"
+  for name in "$@"; do echo '{}' > "$work/assets/$name"; done
+}
+
+compare() { # compare FAKE_DIFF BASELINE PR_COMMENT: runs diff.sh after a passing check, prints the step's status
+  rm -rf "$work/dws" "$work/dtemp"
+  mkdir -p "$work/dws" "$work/dtemp"
+  : > "$work/dws.output"
+  : > "$work/dws.summary"
+  : > "$work/gh.log"
+  rm -f "$work/gh.body" "$work/diff.args"
+  printf '{"result":{"status":"pass"},"sbom":{"path":"bom.json"}}' > "$work/dws/witnyx-report.json"
+  echo '{}' > "$work/dws/bom.json"
+  printf '{"pull_request":{"number":7}}' > "$work/event.json"
+  (cd "$work/dws" && PATH="$work/diffbin:$PATH" FAKE_DIFF=$1 FAKE_DIFF_ARGS="$work/diff.args" FAKE_GH_LOG="$work/gh.log" \
+    FAKE_GH_BODY="$work/gh.body" FAKE_TAG=$fake_tag FAKE_ASSETS="$work/assets" FAKE_COMMENT_ID=$fake_comment \
+    FAKE_GH_DENY=$fake_deny INPUT_BASELINE=$2 INPUT_PR_COMMENT=$3 INPUT_SBOM='' INPUT_REPORT_FILE=witnyx-report.json \
+    RUNNER_TEMP="$work/dtemp" GITHUB_OUTPUT="$work/dws.output" GITHUB_STEP_SUMMARY="$work/dws.summary" \
+    GITHUB_REPOSITORY=acme/app GITHUB_EVENT_NAME=$event GITHUB_EVENT_PATH="$work/event.json" GITHUB_REF=$ref \
+    bash "$root/scripts/diff.sh" > "$work/dws.log" 2>&1)
+  echo "step=$?"
+}
+annotations() { grep '^::' "$work/dws.log"; }
+base="$work/dtemp/witnyx-baseline"
+
+assets bom.json witnyx-report.json
+check 'without baseline nothing is compared' "step=0${nl}0" "$(compare ok '' true; wc -l < "$work/gh.log" | tr -d ' ')"
+check 'nothing is in the outputs or the summary then' '' "$(cat "$work/dws.output" "$work/dws.summary")"
+
+check 'the latest release is compared, and the step stays green' step=0 "$(compare ok latest-release true)"
+check 'the SBOM and report of the release are the old side, this run'"'"'s the new side' \
+  "diff --no-agent --old $base/bom.json --old $base/witnyx-report.json --new bom.json --new witnyx-report.json --output markdown=$work/dtemp/witnyx-diff.md --output json=$work/dtemp/witnyx-diff.json" \
+  "$(paste -sd' ' - < "$work/diff.args")"
+check 'the Markdown diff goes to the summary' '- **Components:** 1 added' "$(grep Components "$work/dws.summary")"
+check 'the outputs name the diff files' "diff-file=$work/dtemp/witnyx-diff.json${nl}diff-markdown-file=$work/dtemp/witnyx-diff.md" \
+  "$(cat "$work/dws.output")"
+check 'the release is found, its two files downloaded, and a new comment made' \
+  "release view --repo acme/app --json tagName --jq .tagName${nl}release download v1.0.0 --repo acme/app --pattern bom.json --dir $base${nl}release download v1.0.0 --repo acme/app --pattern witnyx-report.json --dir $base${nl}POST repos/acme/app/issues/7/comments" \
+  "$(sed -e 's/^api --paginate .*/LIST/' -e 's/^api --method \([A-Z]*\) \([^ ]*\) .*/\1 \2/' "$work/gh.log" | grep -v '^LIST$')"
+check 'the comment starts with the marker' '<!-- witnyx/check:diff -->' "$(head -n 1 "$work/gh.body")"
+check 'no annotation when all went well' '' "$(annotations)"
+
+fake_comment=1234
+compare ok v1.0.0 true >/dev/null
+check 'a tag is used as given, and the comment from an earlier run is updated' \
+  "PATCH repos/acme/app/issues/comments/1234" "$(grep -- '--method' "$work/gh.log" | cut -d' ' -f3-4)"
+check 'no release lookup for a tag' 0 "$(grep -c 'release view' "$work/gh.log")"
+fake_comment=
+
+fake_deny=1
+check 'a refused comment keeps the step green' step=0 "$(compare ok latest-release true)"
+check 'and is a warning that names the permission' 1 "$(annotations | grep -c '^::warning title=Witnyx diff::.*pull-requests: write')"
+check 'the summary still has the diff' 1 "$(grep -c 'Components' "$work/dws.summary")"
+fake_deny=
+
+compare ok latest-release false >/dev/null
+check 'pr-comment false makes no comment' 0 "$(grep -c '^api' "$work/gh.log")"
+event=push
+compare ok latest-release true >/dev/null
+check 'a push makes no comment' 0 "$(grep -c '^api' "$work/gh.log")"
+event=pull_request
+
+fake_tag=
+check 'no release yet: the step stays green' step=0 "$(compare ok latest-release true)"
+check 'and a notice says so' '::notice title=Witnyx diff::acme/app has no published release yet, so there is nothing to compare with.' \
+  "$(annotations)"
+fake_tag=v1.0.0
+
+ref=refs/tags/v1.0.0
+compare ok latest-release true >/dev/null
+check 'the release being built is not its own baseline' 1 "$(annotations | grep -c 'is the release this run builds')"
+check 'nothing is downloaded then' 0 "$(grep -c 'release download' "$work/gh.log")"
+ref=refs/pull/7/merge
+
+assets
+check 'a release without the files: the step stays green' step=0 "$(compare ok latest-release true)"
+check 'and a warning shows how to attach them' 1 \
+  "$(annotations | grep -c 'Release v1.0.0 has no asset named bom.json witnyx-report.json.*gh release upload <tag> bom.json witnyx-report.json')"
+check 'witnyx diff does not run then' '' "$(cat "$work/diff.args" 2>/dev/null)"
+
+assets witnyx-report.json
+compare ok latest-release true >/dev/null
+check 'a release with the report only: the reports are compared, with the new SBOM too' \
+  "diff --no-agent --old $base/witnyx-report.json --new bom.json --new witnyx-report.json" \
+  "$(head -n 8 "$work/diff.args" | paste -sd' ' -)"
+assets bom.json witnyx-report.json
+
+check 'a witnyx without diff: the step stays green' step=0 "$(compare old latest-release true)"
+check 'and a warning says to use a release with diff' 1 "$(annotations | grep -c 'has no diff command')"
+check 'gh is not called then' 0 "$(wc -l < "$work/gh.log" | tr -d ' ')"
+
+check 'a diff that fails: the step stays green' step=0 "$(compare error latest-release true)"
+check 'and the warning carries the error' 1 "$(annotations | grep -c 'exit code 2): error WX-CONFIG: Nothing to compare')"
+check 'no comment then' 0 "$(grep -c '^api' "$work/gh.log")"
+
+compare long latest-release true >/dev/null
+check 'a long diff is cut below the comment limit' 1 "$(test "$(wc -c < "$work/gh.body")" -lt 65536 && echo 1)"
+check 'and says where the rest is' 1 "$(tail -n 1 "$work/gh.body" | grep -c 'the run summary has all of it')"
+check 'the summary keeps every line' 3000 "$(grep -c '^| `pkg' "$work/dws.summary")"
+
+check 'a baseline that is not a tag is refused' 1 "$(compare ok '--help' true >/dev/null; annotations | grep -c "baseline must be latest-release or a release tag, not '--help'")"
+check 'pr-comment takes only true or false' 1 "$(compare ok latest-release yes >/dev/null; annotations | grep -c "pr-comment must be true or false, not 'yes'")"
+
 if [ "$failures" -gt 0 ]; then
   echo "run-tests: $failures failed"
   exit 1
