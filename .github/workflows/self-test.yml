@@ -1,7 +1,7 @@
 # Runs the Action from this commit on Linux, macOS and Windows against the latest Witnyx release and the live
 # sources: a fixture with log4j-core 2.14.1 must fail with an actively exploited finding, and a clean fixture must
-# pass. It runs only in a public repository (spec D23): before the launch every job is skipped, and the CLI has no
-# public release to download yet.
+# pass. It runs only in witnyx/check, not in forks; a scheduled run has no repository in its event, so the
+# repository's name is what is compared.
 name: Self-test
 
 on:
@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   action:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ github.repository == 'witnyx/check' }}
     name: action (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -68,7 +68,7 @@ jobs:
           test -s vulnerable.sarif
 
   sarif-upload:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ github.repository == 'witnyx/check' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
