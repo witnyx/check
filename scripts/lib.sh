@@ -65,6 +65,44 @@ release_tag() {
   esac
 }
 
+# release_tag_ok TAG: true when TAG can name a release of this repository in a gh call: no option, no space.
+release_tag_ok() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._/+-]*$ ]]
+}
+
+# latest_release_tag: the tag of this repository's latest release (never a draft or a pre-release). Fails, printing
+# nothing, when there is none, or none that gh can read.
+latest_release_tag() {
+  local tag
+  tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null) || return 1
+  [ -n "$tag" ] || return 1
+  printf '%s\n' "$tag"
+}
+
+# release_asset TAG PATTERN DIR: downloads the one asset of the release TAG of this repository whose name matches
+# PATTERN (gh's glob; a plain file name matches itself) into the folder DIR, and prints its path. Returns 1 when no
+# asset matches or the download fails, and 3 when more than one matches; DIR then gets nothing.
+release_asset() {
+  local tag=$1 pattern=$2 dir=$3 staging count file
+  staging="$dir/.download"
+  rm -rf "$staging"
+  mkdir -p "$staging"
+  if ! gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$pattern" --dir "$staging" >/dev/null 2>&1; then
+    rm -rf "$staging"
+    return 1
+  fi
+  count=$(find "$staging" -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d ' ')
+  if [ "$count" != 1 ]; then
+    rm -rf "$staging"
+    if [ "$count" = 0 ]; then return 1; fi
+    return 3
+  fi
+  file=$(find "$staging" -mindepth 1 -maxdepth 1 -type f)
+  mv -f -- "$file" "$dir/"
+  rm -rf "$staging"
+  printf '%s\n' "$dir/$(basename "$file")"
+}
+
 # evidence_stem REPORT_FILE: the name that the HTML report and the OpenVEX document attached to a release share:
 # report-file's file name without .json (witnyx-report by default), so that two uses of the Action with their own
 # report-file never overwrite each other's files.

@@ -2,9 +2,12 @@
 # sources: a fixture with log4j-core 2.14.1 must fail with an actively exploited finding, and a clean fixture must
 # pass. The first use installs cosign itself and the second finds it on the PATH; verify-signature true fails
 # either if the signature is not checked. attach-to-release on the clean fixture must attach nothing, since no
-# run of those jobs is a release. On a rehearsal tag (v1.2.0-rc.1) only, the job release-evidence attaches the
-# evidence to a draft release of that tag and checks it. It runs only in witnyx/check, not in forks; a scheduled
-# run has no repository in its event, so the repository's name is what is compared.
+# run of those jobs is a release, and issue on it must write nothing: no finding, or not a scheduled or manual run.
+# On a rehearsal tag (v1.3.0-rc.1) only, the job release-evidence attaches the evidence to a draft release of that
+# tag, checks it, then checks the draft's SBOM with release-sbom. The job issue opens, updates and closes a real
+# issue, so it runs only when started by hand with its input; only an admin can delete that issue afterwards. It all
+# runs only in witnyx/check, not in forks; a scheduled run has no repository in its event, so the repository's name
+# is what is compared.
 name: Self-test
 
 on:
@@ -15,6 +18,11 @@ on:
   schedule:
     - cron: '41 5 * * 1'
   workflow_dispatch:
+    inputs:
+      issue:
+        description: Also open, update and close a real issue in witnyx/check (an admin deletes it afterwards)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -25,6 +33,9 @@ jobs:
     name: action (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read # issue on the clean fixture lists the issues on a scheduled or manual run, and writes none
     strategy:
       fail-fast: false
       matrix:
@@ -55,6 +66,7 @@ jobs:
           report-file: clean.json
           sarif-file: clean.sarif
           attach-to-release: 'true'
+          issue: 'true'
       - name: Compare the outputs with what each SBOM must give
         shell: bash
         env:
@@ -64,6 +76,7 @@ jobs:
           CLEAN_RESULT: ${{ steps.clean.outputs.result }}
           CLEAN_CODE: ${{ steps.clean.outputs.exit-code }}
           CLEAN_ATTACHED: ${{ steps.clean.outputs.attached }}
+          CLEAN_ISSUE: ${{ steps.clean.outputs.issue }}
         run: |
           test "$VULNERABLE_RESULT" = fail
           test "$VULNERABLE_CODE" = 1
@@ -71,6 +84,7 @@ jobs:
           test "$CLEAN_RESULT" = pass
           test "$CLEAN_CODE" = 0
           test -z "$CLEAN_ATTACHED"
+          test -z "$CLEAN_ISSUE"
           test -s vulnerable.sarif
 
   sarif-upload:
@@ -90,8 +104,9 @@ jobs:
           sbom: test/fixtures/clean.cdx.json
 
   # A pushed rehearsal tag only: make a draft release of it, attach the evidence of the log4j fixture with one
-  # approved entry, check the draft's files and the OpenVEX document, and delete the draft. A normal release tag
-  # never runs it, so the Action's releases carry no fixture files. The tag stays for the owner to delete.
+  # approved entry, check the draft's files and the OpenVEX document, check the draft's SBOM again with release-sbom
+  # (without the approval, so the finding is active), and delete the draft. A normal release tag never runs it, so
+  # the Action's releases carry no fixture files. The tag stays for the owner to delete.
   release-evidence:
     if: ${{ github.repository == 'witnyx/check' && github.event_name == 'push' && github.ref_type == 'tag' }}
     runs-on: ubuntu-24.04
@@ -146,9 +161,111 @@ jobs:
           test "$names" = 'log4j-2.14.1.cdx.json witnyx-report.html witnyx-report.json witnyx-report.openvex.json'
           jq -e '.author == "Witnyx self-test" and ([.statements[].vulnerability.name] == ["CVE-2021-44228"])' \
             "$RUNNER_TEMP/witnyx-evidence/witnyx-report.openvex.json"
+      # The SBOM's name comes from the draft's witnyx-report.json. issue writes nothing on a tag push.
+      - name: Check the draft's SBOM with release-sbom
+        id: recheck
+        uses: ./
+        with:
+          release-sbom: ${{ github.ref_name }}
+          fail-on: none
+          keep-report: 'false'
+          issue: 'true'
+      - name: The release's SBOM was checked, and its exploited finding found
+        env:
+          EXPLOITED: ${{ steps.recheck.outputs.exploited-count }}
+          RESULT: ${{ steps.recheck.outputs.result }}
+          ISSUE: ${{ steps.recheck.outputs.issue }}
+        run: |
+          test "$RESULT" = pass
+          test "$EXPLOITED" -ge 1
+          test -z "$ISSUE"
+          jq -e '.sbom.path | endswith("witnyx-release/log4j-2.14.1.cdx.json")' witnyx-report.json
       - name: Delete the draft
         if: ${{ always() }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+
+  # Started by hand with the input issue only: the log4j fixture opens the issue (or reopens one that an earlier run
+  # closed), the same check again writes nothing, and the clean fixture closes it with one comment. The issue is
+  # public until an admin deletes it: the job's token cannot.
+  issue:
+    if: ${{ github.repository == 'witnyx/check' && github.event_name == 'workflow_dispatch' && inputs.issue }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write # open, update and close the test issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The log4j fixture opens the issue, and the job stays green
+        id: open
+        uses: ./
+        with:
+          sbom: test/fixtures/log4j-2.14.1.cdx.json
+          report-file: self-test-issue.json
+          upload-sarif: 'false'
+          keep-report: 'false'
+          issue: 'true'
+      - name: The issue is open and lists the finding
+        id: first
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ steps.open.outputs.issue }}
+        run: |
+          test -n "$ISSUE"
+          echo "### Delete issue #$ISSUE by hand once this run is done: only an admin can." >> "$GITHUB_STEP_SUMMARY"
+          gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE" > issue.json
+          jq -e '.state == "open" and .user.login == "github-actions[bot]"' issue.json
+          jq -e '.body | startswith("<!-- witnyx/check:issue self-test-issue -->") and contains("CVE-2021-44228")' issue.json
+          jq -e '.title == "Witnyx: actively exploited or malicious component in log4j-2.14.1.cdx.json on \(env.GITHUB_REF_NAME)"' issue.json
+          echo "updated=$(jq -r .updated_at issue.json)" >> "$GITHUB_OUTPUT"
+          echo "comments=$(jq -r .comments issue.json)" >> "$GITHUB_OUTPUT"
+      - name: The same check again
+        id: again
+        uses: ./
+        with:
+          sbom: test/fixtures/log4j-2.14.1.cdx.json
+          report-file: self-test-issue.json
+          upload-sarif: 'false'
+          keep-report: 'false'
+          issue: 'true'
+      - name: Nothing was written
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ steps.open.outputs.issue }}
+          AGAIN: ${{ steps.again.outputs.issue }}
+          UPDATED: ${{ steps.first.outputs.updated }}
+        run: |
+          test "$AGAIN" = "$ISSUE"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE" --jq .updated_at)" = "$UPDATED"
+      - name: The clean fixture closes it
+        id: clean
+        uses: ./
+        with:
+          sbom: test/fixtures/clean.cdx.json
+          report-file: self-test-issue.json
+          upload-sarif: 'false'
+          keep-report: 'false'
+          issue: 'true'
+      - name: The issue is closed, with one more comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ steps.open.outputs.issue }}
+          CLEAN: ${{ steps.clean.outputs.issue }}
+          COMMENTS: ${{ steps.first.outputs.comments }}
+        run: |
+          test -z "$CLEAN"
+          gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE" > issue.json
+          jq -e --argjson n "$COMMENTS" '.state == "closed" and .state_reason == "completed" and .comments == $n + 1' issue.json
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments" --jq '.[].body' > comments.txt
+          grep -q 'so this issue is closed' < <(tail -n 3 comments.txt)
+      - name: Close the issue if a step failed
+        if: ${{ failure() && steps.open.outputs.issue != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ steps.open.outputs.issue }}
+        run: gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/$ISSUE" -f state=closed >/dev/null

@@ -51,6 +51,12 @@ inputs:
   vex-author:
     description: With attach-to-release, who issues the OpenVEX document of the approved "not affected" entries, for example "Example Corp PSIRT"; it is published. Empty, no OpenVEX document is attached.
     default: ''
+  release-sbom:
+    description: Check the SBOM attached to a release of this repository instead of one in the workspace, latest-release or a tag. The asset is the one named like sbom (its file name; a pattern such as *.cdx.json works), else the one that the release's JSON report (report-file's name) names. A release without it fails the job. Nothing is uploaded to code scanning. Empty, the workspace's SBOM is checked.
+    default: ''
+  issue:
+    description: On a scheduled or manual run, keep one issue that lists the actively exploited and known malicious findings, commented on when they change and closed when none is left (needs issues write). Then the job does not fail on them. Other events write nothing, with a warning.
+    default: 'false'
 
 outputs:
   result:
@@ -74,6 +80,9 @@ outputs:
   attached:
     description: The names of the files attached to the release, separated by spaces. Empty when none were.
     value: ${{ steps.attach.outputs.attached }}
+  issue:
+    description: With issue, the number of the issue that lists the actively exploited and known malicious findings. Empty when there are none, or when it could not be written.
+    value: ${{ steps.issue.outputs.issue }}
 
 runs:
   using: composite
@@ -134,8 +143,10 @@ runs:
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
         INPUT_REPORT_FILE: ${{ inputs.report-file }}
         INPUT_ATTACH_TO_RELEASE: ${{ inputs.attach-to-release }}
+        INPUT_RELEASE_SBOM: ${{ inputs.release-sbom }}
         WITNYX_TAG: ${{ steps.install.outputs.tag }}
         CACHE_DIR: ${{ runner.temp }}/witnyx-cache
+        GH_TOKEN: ${{ github.token }}
       run: bash "$GITHUB_ACTION_PATH/scripts/run.sh"
 
     # Never fails the job: a release without the files or a comment that cannot be written is a warning.
@@ -147,8 +158,9 @@ runs:
       env:
         INPUT_BASELINE: ${{ inputs.baseline }}
         INPUT_PR_COMMENT: ${{ inputs.pr-comment }}
-        INPUT_SBOM: ${{ inputs.sbom }}
+        INPUT_SBOM: ${{ steps.run.outputs.release-sbom-file || inputs.sbom }}
         INPUT_REPORT_FILE: ${{ inputs.report-file }}
+        RELEASE_TAG: ${{ steps.run.outputs.release-tag }}
         GH_TOKEN: ${{ github.token }}
       run: bash "$GITHUB_ACTION_PATH/scripts/diff.sh"
 
@@ -161,7 +173,7 @@ runs:
       env:
         INPUT_ATTACH_TO_RELEASE: ${{ inputs.attach-to-release }}
         INPUT_VEX_AUTHOR: ${{ inputs.vex-author }}
-        INPUT_SBOM: ${{ inputs.sbom }}
+        INPUT_SBOM: ${{ steps.run.outputs.release-sbom-file || inputs.sbom }}
         INPUT_REPORT_FILE: ${{ inputs.report-file }}
         INPUT_ARGS: ${{ inputs.args }}
         WITNYX_TAG: ${{ steps.install.outputs.tag }}
@@ -169,6 +181,24 @@ runs:
         HTML_FILE: ${{ steps.run.outputs.html-file }}
         GH_TOKEN: ${{ github.token }}
       run: bash "$GITHUB_ACTION_PATH/scripts/attach.sh"
+
+    # Never fails the job either: another event or a missing permission is a warning, and then no issue carries the
+    # findings, so the last step fails the job on them as usual.
+    - name: Keep the issue current
+      id: issue
+      if: ${{ !cancelled() && inputs.issue != 'false' && steps.run.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        INPUT_ISSUE: ${{ inputs.issue }}
+        INPUT_SBOM: ${{ inputs.sbom }}
+        INPUT_REPORT_FILE: ${{ inputs.report-file }}
+        CHECK_RESULT: ${{ steps.run.outputs.result }}
+        CHECK_EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+        RELEASE_TAG: ${{ steps.run.outputs.release-tag }}
+        RELEASE_SBOM_FILE: ${{ steps.run.outputs.release-sbom-file }}
+        GH_TOKEN: ${{ github.token }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/issue.sh"
 
     # Not after a check that could not run (exit code 2): its download may have stopped halfway.
     - name: Save the data cache
@@ -180,8 +210,9 @@ runs:
           !${{ runner.temp }}/witnyx-cache/uploads
         key: ${{ steps.cache.outputs.cache-primary-key }}
 
+    # Not with release-sbom: a release's findings would replace the default branch's alerts.
     - name: Upload the findings to code scanning
-      if: ${{ !cancelled() && inputs.upload-sarif == 'true' && steps.run.outputs.sarif-present == 'true' }}
+      if: ${{ !cancelled() && inputs.upload-sarif == 'true' && inputs.release-sbom == '' && steps.run.outputs.sarif-present == 'true' }}
       uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         sarif_file: ${{ steps.run.outputs.sarif-file }}
@@ -203,13 +234,21 @@ runs:
         if-no-files-found: ignore
         retention-days: 90
 
+    # With issue, findings that only the rule exploited failed on, and that the issue lists, end the job green: the
+    # issue is the signal, not a red run every day.
     - name: End the job with the check's exit code
       if: ${{ !cancelled() && steps.run.outcome == 'success' }}
       shell: bash
       env:
         EXIT_CODE: ${{ steps.run.outputs.exit-code }}
         RESULT: ${{ steps.run.outputs.result }}
+        CARRIES: ${{ steps.issue.outputs.carries-failure }}
+        ISSUE: ${{ steps.issue.outputs.issue }}
       run: |
+        if [ "$EXIT_CODE" = 1 ] && [ "$CARRIES" = true ] && [[ "$ISSUE" =~ ^[0-9]+$ ]]; then
+          echo "::notice title=Witnyx::The actively exploited or known malicious findings are listed in issue #$ISSUE, so the job does not fail on them."
+          exit 0
+        fi
         if [ "$EXIT_CODE" != 0 ]; then
           echo "::error title=Witnyx::witnyx check ended with exit code $EXIT_CODE (result: $RESULT). The run summary has the report."
           exit "$EXIT_CODE"
