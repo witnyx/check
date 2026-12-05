@@ -233,7 +233,8 @@ Runners: Linux x64 and ARM64, macOS on Apple silicon, Windows x64.
 - **Approvals live in your repository.** A "not affected" entry in `.witnyx.yml` counts only once a person has approved it, and that approval is only as trustworthy as the review of the change to `.witnyx.yml`. Protect that file as you protect your code: review every change to it.
 - **SARIF locations.** The Action checks from the workspace root and refuses `--repo-dir` in `args`, so every location in the SARIF report is relative to the repository root, as code scanning expects. For a project in a subfolder, pass its SBOM with `sbom`.
 - **Private repositories.** Code scanning needs GitHub Code Security on a private repository. Without it, set `upload-sarif: false`.
-- **What leaves the runner.** The package names and versions of your SBOM go to OSV.dev. The public lists of CISA, ENISA and endoflife.date are downloaded. Nothing goes to Witnyx.
+- **Your account's default SECURITY.md.** A repository with no SECURITY.md of its own (in `.github/`, the root or `docs/`) gets the one in the public `.github` repository of its owner, and GitHub shows that one on the Security tab. With Witnyx 0.5.0 or later, the Action looks for it there with the job's token, which needs no extra permission, and passes its address to `witnyx check` as `--security-md-url`. So such a repository is no longer reported for a missing SECURITY.md. If the file cannot be read, the report says it was not checked, as a note, not a finding. A `--security-md-url` in `args` is used instead.
+- **What leaves the runner.** The package names and versions of your SBOM go to OSV.dev. The public lists of CISA, ENISA and endoflife.date are downloaded. For a repository without its own SECURITY.md, your account's default is read from GitHub. Nothing goes to Witnyx.
 - **The cache** holds only those public lists, never the state of `witnyx upload`.
 
 ## Versions

@@ -116,6 +116,55 @@ fetch_release_sbom() {
   echo "witnyx/check: checking $name, the SBOM attached to the release $release_tag; its findings are not uploaded to code scanning"
 }
 
+# own_security_md: true when the workspace holds a SECURITY.md where GitHub and witnyx check look for one: .github/,
+# the root or docs/, its name in any case. witnyx check then reads it, and the owner's default does not apply.
+own_security_md() {
+  local name='[Ss][Ee][Cc][Uu][Rr][Ii][Tt][Yy].[Mm][Dd]' file
+  # shellcheck disable=SC2231 # $name is the glob itself
+  for file in .github/$name $name docs/$name; do
+    if [ -f "$file" ]; then return 0; fi
+  done
+  return 1
+}
+
+# list_contents REPO FOLDER: prints the GitHub listing of FOLDER of REPO (its root when FOLDER is empty). Fails,
+# printing nothing, when it is not there (HTTP 404), and with one line in the log when the call fails otherwise.
+list_contents() {
+  local err="$RUNNER_TEMP/witnyx-security-md.err"
+  if gh api "repos/$1/contents${2:+/$2}" 2>"$err"; then return 0; fi
+  if ! grep -q '(HTTP 404)' "$err"; then
+    echo "witnyx/check: cannot look for the default SECURITY.md in $1 ($(head -n 1 "$err" | tr -d '\r')); witnyx check reads only this repository's" >&2
+  fi
+  return 1
+}
+
+# owner_security_md_url: the download address of the SECURITY.md that GitHub shows for a repository with none of its
+# own: the default in the owner's public .github repository, in .github/, the root or docs/ (GitHub's order, and
+# witnyx check's), its name in any case. The root's listing says which of the two folders are there. Prints nothing
+# when there is no such repository or file, or when a call fails: a folder that cannot be read may hold the file
+# that GitHub shows, so no later folder stands in for it.
+owner_security_md_url() {
+  local repo="${GITHUB_REPOSITORY_OWNER:-}/.github" root listing folder url
+  [[ "${GITHUB_REPOSITORY_OWNER:-}" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || return 0
+  command -v gh >/dev/null 2>&1 || return 0
+  root=$(list_contents "$repo" '') || return 0
+  for folder in .github '' docs; do
+    if [ -z "$folder" ]; then
+      listing=$root
+    elif jq -e --arg folder "$folder" 'any(arrays | .[]; .type? == "dir" and .name? == $folder)' <<< "$root" >/dev/null 2>&1; then
+      listing=$(list_contents "$repo" "$folder") || return 0
+    else
+      continue
+    fi
+    url=$(jq -r 'first(arrays | .[] | objects | select(.type == "file" and (.name | strings | ascii_downcase) == "security.md")
+      | .download_url | strings) // empty' <<< "$listing" 2>/dev/null)
+    if [ -n "$url" ]; then
+      printf '%s\n' "$url"
+      return 0
+    fi
+  done
+}
+
 # A path input with a line break is refused before anything runs (report-file and sarif-file go to the outputs),
 # and its value is not repeated.
 for input in sbom report-file sarif-file release-sbom; do
@@ -134,6 +183,7 @@ done
 # The extra arguments, split on spaces. --repo-dir is refused: SARIF locations are relative to the workspace root
 # only while the check runs there with the default --repo-dir.
 extra=()
+security_md_in_args=false
 if [ -n "${INPUT_ARGS:-}" ]; then read -r -a extra <<< "$INPUT_ARGS"; fi
 for argument in "${extra[@]+"${extra[@]}"}"; do
   case "$argument" in
@@ -141,8 +191,21 @@ for argument in "${extra[@]+"${extra[@]}"}"; do
       echo "witnyx/check: args must not set --repo-dir; the Action checks from the workspace root so that SARIF locations are right" >&2
       finish 2 error 0
       ;;
+    --security-md-url | --security-md-url=*) security_md_in_args=true ;;
   esac
 done
+
+# The owner's default SECURITY.md, which GitHub shows for a repository with none of its own; witnyx check reads it
+# only then, and Witnyx 0.5.0 is the first with --security-md-url. Not looked for when args set it (the option is
+# taken once) or the workspace has its own, and passed only as one line of https.
+security_md=()
+if [ "$security_md_in_args" = false ] && version_at_least "${WITNYX_TAG:-}" 0.5.0 && ! own_security_md; then
+  url=$(owner_security_md_url)
+  if [ -n "$url" ] && one_line "$url" && [[ "$url" == https://* ]]; then
+    security_md=(--security-md-url "$url")
+    echo "witnyx/check: this repository has no SECURITY.md of its own, so witnyx check reads the default of $GITHUB_REPOSITORY_OWNER: $url"
+  fi
+fi
 
 sbom=()
 if [ -n "${INPUT_RELEASE_SBOM:-}" ]; then
@@ -167,7 +230,7 @@ fi
 rm -f -- "$INPUT_REPORT_FILE" "$INPUT_SARIF_FILE" "$markdown" ${html:+"$html"}
 
 witnyx check "${sbom[@]+"${sbom[@]}"}" --no-agent --fail-on "$INPUT_FAIL_ON" --cache-dir "$CACHE_DIR" \
-  "${outputs[@]}" "${extra[@]+"${extra[@]}"}"
+  "${outputs[@]}" "${security_md[@]+"${security_md[@]}"}" "${extra[@]+"${extra[@]}"}"
 code=$?
 
 if [ -s "$markdown" ]; then cat "$markdown" >> "$GITHUB_STEP_SUMMARY"; fi

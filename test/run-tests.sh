@@ -875,6 +875,126 @@ check 'a release-sbom that is no tag is refused, before any download' "result=er
   "$(rrun -- '' | grep '^result=') $(grep -c 'release download' "$work/rgh.log")"
 check 'a release-sbom that is no tag is refused' 1 "$(rrun '--help' '' >/dev/null; r_errors | grep -c "release-sbom must be latest-release or a release tag, not '--help'")"
 
+# --- run.sh with the owner's default SECURITY.md, with a stand-in gh -----------------------------------------
+mkdir -p "$work/smdbin"
+cat > "$work/smdbin/gh" <<'EOF'
+#!/usr/bin/env bash
+# Stand-in for gh api on acme/.github: logs each call and answers a folder's listing from FAKE_CONTENTS/<folder>.json
+# (root.json for the root). No such file: HTTP 404, as for a repository or folder that is not there. FAKE_GH_FAIL
+# (all, or a file name such as root.json): that call fails as a server error does.
+echo "$*" >> "$FAKE_GH_LOG"
+case "$1 $2" in
+  'api repos/acme/.github/contents') file=root.json ;;
+  'api repos/acme/.github/contents/'*) file=${2#repos/acme/.github/contents/}.json ;;
+  *) echo "unexpected call: $*" >&2; exit 1 ;;
+esac
+case "$FAKE_GH_FAIL" in all | "$file") echo 'gh: Server Error (HTTP 502)' >&2; exit 1 ;; esac
+if [ ! -f "$FAKE_CONTENTS/$file" ]; then echo 'gh: Not Found (HTTP 404)' >&2; exit 1; fi
+cat "$FAKE_CONTENTS/$file"
+EOF
+chmod +x "$work/smdbin/gh"
+
+smd_url() { echo "https://raw.githubusercontent.com/acme/.github/main/$1"; }
+smd_repo() { # smd_repo PATH...: acme/.github holds these files; the root lists the folders they are in
+  local path folder name file
+  rm -rf "$work/contents"
+  mkdir -p "$work/contents"
+  : > "$work/contents/root.lines"
+  for path in "$@"; do
+    case "$path" in
+      */*) folder=${path%%/*} name=${path#*/}
+        printf '{"name":"%s","type":"dir","download_url":null}\n' "$folder" >> "$work/contents/root.lines" ;;
+      *) folder=root name=$path ;;
+    esac
+    printf '{"name":"%s","type":"file","download_url":"%s"}\n' "$name" "$(smd_url "$path")" >> "$work/contents/$folder.lines"
+  done
+  for folder in root .github docs; do
+    file="$work/contents/$folder.lines"
+    if [ -f "$file" ]; then jq -s 'unique_by(.name)' "$file" > "${file%.lines}.json"; fi
+  done
+}
+smd_witnyx=v0.5.0
+smd_owner=acme
+smd_fail=
+smd_own=
+srun() { # srun ARGS: runs run.sh, prints the --security-md-url that reached witnyx check and its value, if any
+  rm -rf "$work/ws" "$work/args"
+  mkdir -p "$work/ws"
+  if [ -n "$smd_own" ]; then mkdir -p "$work/ws/$(dirname "$smd_own")" && echo policy > "$work/ws/$smd_own"; fi
+  : > "$work/ws.output"
+  : > "$work/ws.summary"
+  : > "$work/sgh.log"
+  (cd "$work/ws" && PATH="$work/smdbin:$work/bin:$PATH" FAKE_RESULT=pass FAKE_ARGS="$work/args" FAKE_GH_LOG="$work/sgh.log" \
+    FAKE_CONTENTS="$work/contents" FAKE_GH_FAIL=$smd_fail INPUT_ARGS=$1 INPUT_SBOM='' INPUT_RELEASE_SBOM='' \
+    INPUT_FAIL_ON=exploited INPUT_REPORT_FILE=witnyx-report.json INPUT_SARIF_FILE=witnyx.sarif INPUT_ATTACH_TO_RELEASE=false \
+    WITNYX_TAG=$smd_witnyx GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main GITHUB_REPOSITORY=acme/app \
+    GITHUB_REPOSITORY_OWNER=$smd_owner CACHE_DIR="$work/cache" RUNNER_TEMP="$work" GITHUB_OUTPUT="$work/ws.output" \
+    GITHUB_STEP_SUMMARY="$work/ws.summary" bash "$root/scripts/run.sh" > "$work/ws.log" 2>&1)
+  grep -x -A 1 -- --security-md-url "$work/args" | paste -sd' ' -
+}
+s_lines() { grep -c 'SECURITY.md' "$work/ws.log"; }
+
+smd_repo .github/SECURITY.md SECURITY.md docs/SECURITY.md README.md
+check 'the owner'"'"'s SECURITY.md in .github/ reaches witnyx check, before the root'"'"'s and docs/' \
+  "--security-md-url $(smd_url .github/SECURITY.md)" "$(srun '')"
+check 'and the check runs as before' result=pass "$(grep '^result=' "$work/ws.output")"
+check 'the root lists the folders, so only .github/ is read next' \
+  "api repos/acme/.github/contents${nl}api repos/acme/.github/contents/.github" "$(cat "$work/sgh.log")"
+check 'the log says which file is used' 1 \
+  "$(grep -c "^witnyx/check: this repository has no SECURITY.md of its own, so witnyx check reads the default of acme: $(smd_url .github/SECURITY.md)$" "$work/ws.log")"
+smd_repo SECURITY.md docs/SECURITY.md
+check 'without one in .github/, the root'"'"'s' "--security-md-url $(smd_url SECURITY.md)" "$(srun '')"
+check 'and no folder is read that the root does not list' 'api repos/acme/.github/contents' "$(cat "$work/sgh.log")"
+smd_repo docs/security.md docs/README.md README.md
+check 'then the one in docs/, its name in any case' "--security-md-url $(smd_url docs/security.md)" "$(srun '')"
+smd_repo .github/FUNDING.yml docs/README.md README.md
+check 'no SECURITY.md in the owner'"'"'s .github: nothing is passed' '' "$(srun '')"
+check 'and nothing is said' 0 "$(s_lines)"
+smd_repo
+printf '[{"name":"SECURITY.md","type":"dir","download_url":null}]' > "$work/contents/root.json"
+check 'a folder named SECURITY.md is no file' '' "$(srun '')"
+rm -rf "$work/contents"
+check 'the owner has no .github repository: nothing is passed' '' "$(srun '')"
+check 'one call, and nothing is said' "1 0" "$(wc -l < "$work/sgh.log" | tr -d ' ') $(s_lines)"
+
+smd_repo SECURITY.md
+smd_fail=all
+check 'a call that fails: nothing is passed' '' "$(srun '')"
+check 'one line says so, with the reason' 1 \
+  "$(grep -c '^witnyx/check: cannot look for the default SECURITY.md in acme/.github (gh: Server Error (HTTP 502)); witnyx check reads only this repository'"'"'s$' "$work/ws.log")"
+check 'and the check still runs' result=pass "$(grep '^result=' "$work/ws.output")"
+smd_repo .github/SECURITY.md SECURITY.md
+smd_fail=.github.json
+check 'a folder that cannot be read is not skipped for the next one' '' "$(srun '')"
+check 'one line says so then too' 1 "$(grep -c '^witnyx/check: cannot look for the default SECURITY.md' "$work/ws.log")"
+smd_fail=
+
+printf '[{"name":"SECURITY.md","type":"file","download_url":"http://raw.example/SECURITY.md"}]' > "$work/contents/root.json"
+check 'an address that is not https is not passed' '' "$(srun '')"
+printf '[{"name":"SECURITY.md","type":"file","download_url":"https://raw.example/SECURITY.md\\n--offline"}]' > "$work/contents/root.json"
+check 'nor one with a line break' '' "$(srun '')"
+check 'and witnyx check gets no word of it' 0 "$(grep -c -e '^--offline$' -e 'raw.example' "$work/args")"
+
+smd_repo SECURITY.md
+smd_witnyx=v0.4.2
+check 'a Witnyx without --security-md-url gets nothing' '' "$(srun '')"
+check 'and the owner'"'"'s repository is not read' '' "$(cat "$work/sgh.log")"
+smd_witnyx=v0.5.0
+srun '--strict --security-md-url https://example.org/SECURITY.md' >/dev/null
+check 'args that set --security-md-url keep theirs, once' "1 https://example.org/SECURITY.md" \
+  "$(grep -c -x -- --security-md-url "$work/args") $(grep -A 1 -x -- --security-md-url "$work/args" | tail -n 1)"
+check 'and the owner'"'"'s repository is not read' '' "$(cat "$work/sgh.log")"
+srun '--security-md-url=https://example.org/SECURITY.md' >/dev/null
+check 'so do args that set --security-md-url=URL' "0 1" \
+  "$(grep -c -x -- --security-md-url "$work/args") $(grep -c '^--security-md-url=' "$work/args")"
+for smd_own in SECURITY.md .github/security.md docs/Security.md; do
+  check "a workspace with its own $smd_own: nothing is passed, and nothing is read" ' 0' "$(srun '') $(wc -l < "$work/sgh.log" | tr -d ' ')"
+done
+smd_own=
+smd_owner='acme/x'
+check 'an owner that is no GitHub account name is not looked up' ' 0' "$(srun '') $(wc -l < "$work/sgh.log" | tr -d ' ')"
+smd_owner=acme
+
 # --- issue.sh, with a stand-in gh that keeps the issues in a folder ------------------------------------------
 mkdir -p "$work/issuebin"
 cat > "$work/issuebin/gh" <<'EOF'
