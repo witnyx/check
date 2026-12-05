@@ -1,0 +1,6 @@
+# Witnyx settings for this repository, read by the self-test's checks.
+# Every field is described at https://docs.witnyx.dev/config
+version: 1
+
+# witnyx/check publishes no security.txt of its own: the one on witnyx.dev covers it.
+securityTxtUrl: https://witnyx.dev/.well-known/security.txt
