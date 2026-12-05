@@ -278,8 +278,16 @@ jobs:
           test -z "$CLEAN"
           gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE" > issue.json
           jq -e --argjson n "$COMMENTS" '.state == "closed" and .state_reason == "completed" and .comments == $n + 1' issue.json
-          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments" --jq '.[].body' > comments.txt
-          grep -q 'so this issue is closed' < <(tail -n 3 comments.txt)
+          # The last comment says why the issue was closed. GitHub can list a new comment a moment late, so look again.
+          for _ in $(seq 1 6); do
+            if [ "$(gh api -X GET "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments" -f per_page=100 \
+              --jq 'last | .body | contains("so this issue is closed")')" = true ]; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error title=Self-test::The last comment of issue #$ISSUE does not say that it was closed"
+          exit 1
       # Closes every open test issue: the one this job opened, and any second one that a check opened by mistake.
       - name: Close the test issues if a step failed
         if: ${{ failure() }}
