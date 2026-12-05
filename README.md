@@ -243,6 +243,7 @@ Runners: Linux x64 and ARM64, macOS on Apple silicon, Windows x64.
 
 | Version | What changed |
 |---|---|
+| 1.4.0 | With Witnyx 0.5.0 or later, a repository without a SECURITY.md of its own is checked against its account's default one, so it is no longer reported as missing one. No new input. |
 | 1.3.0 | `release-sbom` and `issue`: keeps checking the SBOM attached to your latest release, with one issue for actively exploited and malicious findings. |
 | 1.2.0 | `attach-to-release` and `vex-author`: attaches each release's SBOM, reports and OpenVEX document to it. Checks the release's Sigstore signature by default (installs `cosign`); hardening of outputs and the signature identity. |
 | 1.1.0 | `baseline` and `pr-comment`: compares each run with a release's SBOM and JSON report (`witnyx diff`). |
