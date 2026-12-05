@@ -224,6 +224,23 @@ jobs:
           jq -e '.title == "Witnyx: actively exploited or malicious component in log4j-2.14.1.cdx.json on \(env.GITHUB_REF_NAME)"' issue.json
           echo "updated=$(jq -r .updated_at issue.json)" >> "$GITHUB_OUTPUT"
           echo "comments=$(jq -r .comments issue.json)" >> "$GITHUB_OUTPUT"
+      # GitHub's list of issues filtered by creator can lag a few seconds behind a new issue, and the next check finds
+      # its issue in that list. Wait until the list shows it, or the next check opens a second one. Daily runs are a
+      # day apart, so only this test, which checks again within seconds, needs to wait.
+      - name: Wait until the list of issues shows it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ steps.open.outputs.issue }}
+        run: |
+          for _ in $(seq 1 24); do
+            if grep -qx "$ISSUE" < <(gh api -X GET "repos/$GITHUB_REPOSITORY/issues" -f creator='github-actions[bot]' \
+              -f state=all -f per_page=100 --jq '.[].number'); then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error title=Self-test::Issue #$ISSUE is not in the list of issues after two minutes"
+          exit 1
       - name: The same check again
         id: again
         uses: ./
@@ -263,9 +280,20 @@ jobs:
           jq -e --argjson n "$COMMENTS" '.state == "closed" and .state_reason == "completed" and .comments == $n + 1' issue.json
           gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE/comments" --jq '.[].body' > comments.txt
           grep -q 'so this issue is closed' < <(tail -n 3 comments.txt)
-      - name: Close the issue if a step failed
-        if: ${{ failure() && steps.open.outputs.issue != '' }}
+      # Closes every open test issue: the one this job opened, and any second one that a check opened by mistake.
+      - name: Close the test issues if a step failed
+        if: ${{ failure() }}
         env:
           GH_TOKEN: ${{ github.token }}
-          ISSUE: ${{ steps.open.outputs.issue }}
-        run: gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/$ISSUE" -f state=closed >/dev/null
+          ISSUES: ${{ steps.open.outputs.issue }} ${{ steps.again.outputs.issue }} ${{ steps.clean.outputs.issue }}
+        run: |
+          read -r -a outputs <<< "$ISSUES"
+          {
+            printf '%s\n' "${outputs[@]}"
+            gh api -X GET "repos/$GITHUB_REPOSITORY/issues" -f creator='github-actions[bot]' -f state=open -f per_page=100 \
+              --jq '.[] | select(.pull_request == null and ((.body // "") | startswith("<!-- witnyx/check:issue self-test-issue -->"))) | .number'
+          } | grep -x '[0-9][0-9]*' | sort -un > issues.txt || true
+          while read -r n; do
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/$n" -f state=closed >/dev/null || true
+            echo "### Delete issue #$n by hand: only an admin can." >> "$GITHUB_STEP_SUMMARY"
+          done < issues.txt
