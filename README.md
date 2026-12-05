@@ -53,10 +53,12 @@ Pin the Action to a full commit SHA, with the version in a comment, as you pin e
 | `pr-comment` | `true` | With `baseline`, on a pull request, also post the diff as one comment that later runs update. Needs `pull-requests: write`. |
 | `attach-to-release` | `false` | On a release event or the push of a tag, attach the SBOM, the JSON and HTML reports and the OpenVEX document to that release. Needs `contents: write`. See below. |
 | `vex-author` | | With `attach-to-release`, who issues the OpenVEX document of your approved "not affected" entries, such as `Example Corp PSIRT`. It is published. Empty: no OpenVEX document. |
+| `release-sbom` | | Check the SBOM attached to a release of your repository instead of one in the workspace: `latest-release` or a tag. Nothing is uploaded to code scanning. See below. |
+| `issue` | `false` | On a scheduled or manual run, keep one issue that lists the actively exploited and known malicious findings. Needs `issues: write`. See below. |
 
 ## Outputs
 
-`result` (`pass`, `fail`, `incomplete`, or `error` when the check could not run), `exit-code`, `exploited-count`, `report-file`, `sarif-file`, `diff-file`, the JSON diff when `baseline` is set and the run was compared, and `attached`, the names of the files attached to the release, separated by spaces (empty when none were).
+`result` (`pass`, `fail`, `incomplete`, or `error` when the check could not run), `exit-code`, `exploited-count`, `report-file`, `sarif-file`, `diff-file`, the JSON diff when `baseline` is set and the run was compared, `attached`, the names of the files attached to the release, separated by spaces (empty when none were), and `issue`, the number of the issue that lists the findings (empty when there is none).
 
 The Markdown report goes to the run's summary. The job fails with the check's exit code after the cache, the SARIF upload and the report artifact are done. Before the check runs, the Action deletes the files at `report-file` and `sarif-file`, so a run that writes none never leaves an earlier run's behind. `result` is `error` whenever the check could not run, and no SARIF is uploaded then.
 
@@ -148,6 +150,61 @@ jobs:
 
 When the check fails the job, it stops before the last step, and the draft keeps its files until you publish or delete it.
 
+## Keep checking the latest release
+
+A component can turn up in CISA's catalogue of actively exploited vulnerabilities, or as a malicious package, months after you released it. With `release-sbom: latest-release` and `issue: true`, a scheduled workflow checks the SBOM attached to your latest release once a day, and keeps one issue that lists what it finds:
+
+```yaml
+name: Keep checking the latest release
+on:
+  schedule:
+    - cron: '23 5 * * *' # once a day; choose your own minute
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: witnyx-recheck # one run at a time, so two runs never both open the issue
+jobs:
+  recheck:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # the repository's .witnyx.yml and its releases
+      issues: write # open and update the one issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: witnyx/check@v1
+        with:
+          release-sbom: latest-release
+          issue: true
+```
+
+**Before you turn it on.** It checks the files that `attach-to-release` attaches to each release ([see above](#attach-the-evidence-to-each-release)):
+
+- The Action reads the SBOM's name from the release's JSON report, so use the same `report-file` here as in the workflow that publishes your releases. The default, `witnyx-report.json`, in both is fine. Or set `sbom` to the name of the release's SBOM asset. Only the file name counts, and a pattern such as `*.cdx.json` works when exactly one asset matches.
+- If your latest release has no such files yet, attach them to it once: `gh release upload <tag> bom.json witnyx-report.json`.
+
+A latest release without its SBOM, or no release at all, fails the run: nothing was checked, and a green run would hide that. GitHub emails the person who last changed the workflow's `cron` line about each failed scheduled run, so that is a daily email until it is fixed.
+
+**The issue.**
+
+- It opens when the release has an actively exploited vulnerability (CISA's catalogue or ENISA's list) or a known malicious package (an OSV `MAL-` record): the findings of `fail-on: exploited`. Its table says what each one is and what to do.
+- Later runs write to the same issue only when something changes, each time with a comment, since GitHub notifies watchers of a comment, not of an edit. That is: a new finding; one that went away (fixed in a newer release, assessed "not affected", or no longer listed); or a newer release that still has findings. A run with nothing new writes nothing.
+- When no finding is left, it closes the issue. It never does so after an incomplete check: a source that could not be reached is no evidence that a finding went away.
+- If you close it yourself while findings remain, one comment records that. It then stays closed until a finding it does not list appears. To clear a finding for good, ship a fix, or record an approved "not affected" entry in `.witnyx.yml`.
+- It is found again by a hidden first line, among the issues that the workflow's token opened. Labels you add to it stay. Two uses of the Action, each with its own `report-file`, keep their own issues.
+- While the issue lists the findings, the job stays green: the issue is the signal, not a red run every day. The job fails when the check could not run, when the issue could not be written, or when another `fail-on` rule triggered.
+
+**Things to know.**
+
+- The approvals come from `.witnyx.yml` on the default branch, which the workflow checks out, so an assessment approved after a release counts for that release.
+- `issue` acts only on a scheduled or manual run (`schedule` or `workflow_dispatch`). On a push or a pull request, the failing check is already the signal, so it writes nothing and says so in a warning.
+- With `release-sbom`, nothing is uploaded to code scanning: a release's findings would replace your default branch's alerts. The JSON report is still kept as an artifact for 90 days.
+- In a public repository, GitHub turns scheduled workflows off after 60 days without activity in it. The Actions tab turns them back on.
+- `issue: true` also works without `release-sbom`, for a daily check of a branch. The issue then names the SBOM file and the branch.
+- It checks the latest release only. GitHub's latest release is never a draft or a pre-release.
+
 ## Compare with the last release
 
 With `baseline: latest-release`, the Action runs `witnyx diff` between your last release and this run: the components added, removed and updated, licence changes, the findings new and gone, and the change in SBOM quality. The diff goes to the run's summary and, on a pull request, to one comment that each run updates.
@@ -185,6 +242,7 @@ Runners: Linux x64 and ARM64, macOS on Apple silicon, Windows x64.
 
 | Version | What changed |
 |---|---|
+| 1.3.0 | `release-sbom` and `issue`: keeps checking the SBOM attached to your latest release, with one issue for actively exploited and malicious findings. |
 | 1.2.0 | `attach-to-release` and `vex-author`: attaches each release's SBOM, reports and OpenVEX document to it. Checks the release's Sigstore signature by default (installs `cosign`); hardening of outputs and the signature identity. |
 | 1.1.0 | `baseline` and `pr-comment`: compares each run with a release's SBOM and JSON report (`witnyx diff`). |
 | 1.0.0 | The first release. |

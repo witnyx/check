@@ -48,19 +48,23 @@ fi
 
 # The release: the latest one, or the tag given.
 if [ "$INPUT_BASELINE" = latest-release ]; then
-  if ! tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null) || [ -z "$tag" ]; then
+  if ! tag=$(latest_release_tag); then
     annotate notice "$GITHUB_REPOSITORY has no published release yet, so there is nothing to compare with."
     exit 0
   fi
 else
   tag=$INPUT_BASELINE
 fi
-if ! [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._/+-]*$ ]]; then
+if ! release_tag_ok "$tag"; then
   annotate warning "baseline must be latest-release or a release tag, not '$tag'; the diff was not made."
   exit 0
 fi
 if [ "${GITHUB_REF:-}" = "refs/tags/$tag" ]; then
   annotate notice "The baseline $tag is the release this run builds, so there is nothing to compare with."
+  exit 0
+fi
+if [ -n "${RELEASE_TAG:-}" ] && [ "$tag" = "$RELEASE_TAG" ]; then
+  annotate notice "The baseline $tag is the release whose SBOM this run checks (release-sbom), so there is nothing to compare with."
   exit 0
 fi
 
@@ -97,9 +101,8 @@ for file in "$sbom" "$INPUT_REPORT_FILE"; do
   if [ -z "$file" ]; then continue; fi
   name=$(basename "$file")
   names+=("$name")
-  if gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$dir" >/dev/null 2>&1 \
-    && [ -f "$dir/$name" ]; then
-    old+=(--old "$dir/$name")
+  if path=$(release_asset "$tag" "$name" "$dir"); then
+    old+=(--old "$path")
   fi
 done
 if [ ${#old[@]} -eq 0 ]; then

@@ -2,6 +2,7 @@
 # Offline tests of the Action's scripts: bash test/run-tests.sh
 # A folder of fixtures stands in for the CLI's GitHub releases (file:// addresses), and a stand-in witnyx writes
 # the reports that a real check would write.
+# shellcheck disable=SC2016 # backticks in the expected texts are Markdown code spans, not commands
 set -uo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
@@ -382,7 +383,7 @@ check 'the Markdown diff goes to the summary' '- **Components:** 1 added' "$(gre
 check 'the outputs name the diff files' "diff-file=$work/dtemp/witnyx-diff.json${nl}diff-markdown-file=$work/dtemp/witnyx-diff.md" \
   "$(cat "$work/dws.output")"
 check 'the release is found, its two files downloaded, and a new comment made' \
-  "release view --repo acme/app --json tagName --jq .tagName${nl}release download v1.0.0 --repo acme/app --pattern bom.json --dir $base${nl}release download v1.0.0 --repo acme/app --pattern witnyx-report.json --dir $base${nl}POST repos/acme/app/issues/7/comments" \
+  "release view --repo acme/app --json tagName --jq .tagName${nl}release download v1.0.0 --repo acme/app --pattern bom.json --dir $base/.download${nl}release download v1.0.0 --repo acme/app --pattern witnyx-report.json --dir $base/.download${nl}POST repos/acme/app/issues/7/comments" \
   "$(sed -e 's/^api --paginate .*/LIST/' -e 's/^api --method \([A-Z]*\) \([^ ]*\) .*/\1 \2/' "$work/gh.log" | grep -v '^LIST$')"
 check 'the comment starts with the marker' '<!-- witnyx/check:diff -->' "$(head -n 1 "$work/gh.body")"
 check 'no annotation when all went well' '' "$(annotations)"
@@ -758,6 +759,487 @@ check 'and a warning, with no call to gh and no output' \
   "::warning title=Witnyx evidence::The inputs sbom and report-file must be one line each; nothing was attached.${nl}0 0" \
   "$(a_annotations; echo "$(gh_calls) $(wc -l < "$work/aws.output" | tr -d ' ')")"
 a_report=witnyx-report.json
+
+# --- run.sh with release-sbom, with a stand-in gh -----------------------------------------------------------
+mkdir -p "$work/relbin" "$work/relassets"
+cat > "$work/relbin/gh" <<'EOF'
+#!/usr/bin/env bash
+# Stand-in for gh: the latest release is FAKE_TAG; its assets are the files in FAKE_ASSETS, matched as gh's glob.
+echo "$*" >> "$FAKE_GH_LOG"
+case "$1 $2" in
+  'release view')
+    if [ -z "$FAKE_TAG" ]; then echo 'release not found' >&2; exit 1; fi
+    echo "$FAKE_TAG" ;;
+  'release download')
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --pattern) pattern=$2; shift ;;
+        --dir) dir=$2; shift ;;
+      esac
+      shift
+    done
+    found=0
+    for file in "$FAKE_ASSETS"/*; do
+      name=${file##*/}
+      # shellcheck disable=SC2053 # the pattern is a glob, as gh's is
+      if [[ -f "$file" && "$name" == $pattern ]]; then cp "$file" "$dir/$name"; found=$((found + 1)); fi
+    done
+    if [ "$found" = 0 ]; then echo 'no assets match the file pattern' >&2; exit 1; fi ;;
+esac
+EOF
+chmod +x "$work/relbin/gh"
+
+rel_tag=v1.4.2
+rel_assets() { # rel_assets NAME...: the release's assets; witnyx-report.json names out/app.cdx.json as its SBOM
+  rm -rf "$work/relassets"
+  mkdir -p "$work/relassets"
+  for name in "$@"; do
+    case "$name" in
+      witnyx-report.json | api.json) printf '{"result":{"status":"pass"},"sbom":{"path":"%s"}}' "${rel_report_sbom-out/app.cdx.json}" > "$work/relassets/$name" ;;
+      *) echo '{"bomFormat":"CycloneDX"}' > "$work/relassets/$name" ;;
+    esac
+  done
+}
+rrun() { # rrun RELEASE_SBOM SBOM: runs run.sh with release-sbom, prints the step's status and the outputs it set
+  rm -rf "$work/ws" "$work/args" "$work/witnyx-release"
+  mkdir -p "$work/ws"
+  : > "$work/ws.output"
+  : > "$work/ws.summary"
+  : > "$work/rgh.log"
+  (cd "$work/ws" && PATH="$work/relbin:$work/bin:$PATH" FAKE_RESULT=fail FAKE_ARGS="$work/args" FAKE_GH_LOG="$work/rgh.log" \
+    FAKE_TAG=$rel_tag FAKE_ASSETS="$work/relassets" INPUT_ARGS='' INPUT_SBOM=$2 INPUT_RELEASE_SBOM=$1 \
+    INPUT_FAIL_ON=exploited INPUT_REPORT_FILE=$run_report INPUT_SARIF_FILE=witnyx.sarif INPUT_ATTACH_TO_RELEASE=false \
+    WITNYX_TAG=v0.4.2 GITHUB_EVENT_NAME=schedule GITHUB_REF_TYPE=branch GITHUB_REF_NAME=main GITHUB_REPOSITORY=acme/app \
+    CACHE_DIR="$work/cache" RUNNER_TEMP="$work" GITHUB_OUTPUT="$work/ws.output" GITHUB_STEP_SUMMARY="$work/ws.summary" \
+    bash "$root/scripts/run.sh" > "$work/ws.log" 2>&1)
+  echo "step=$?"
+  grep -E '^(result|release-tag|release-sbom-file|exit-code)=' "$work/ws.output"
+}
+r_errors() { grep '^::error' "$work/ws.log"; }
+relfile="$work/witnyx-release/app.cdx.json"
+
+rel_assets app.cdx.json witnyx-report.json
+check 'release-sbom: latest-release checks the SBOM that the release'"'"'s report names' \
+  "step=0${nl}result=fail${nl}release-tag=v1.4.2${nl}release-sbom-file=$relfile${nl}exit-code=1" "$(rrun latest-release '')"
+check 'the release is found, then its report and the SBOM it names are downloaded, outside the workspace' \
+  "release view --repo acme/app --json tagName --jq .tagName${nl}release download v1.4.2 --repo acme/app --pattern witnyx-report.json --dir $work/witnyx-release/report/.download${nl}release download v1.4.2 --repo acme/app --pattern app.cdx.json --dir $work/witnyx-release/.download" \
+  "$(cat "$work/rgh.log")"
+check 'witnyx check reads the downloaded SBOM' "check $relfile --no-agent" "$(head -n 3 "$work/args" | paste -sd' ' -)"
+check 'nothing is downloaded into the workspace' '' "$(find "$work/ws" -mindepth 1 ! -name witnyx-report.json ! -name witnyx.sarif)"
+check 'the summary says what was checked, before the report' \
+  "Checked \`app.cdx.json\`, the SBOM attached to the release v1.4.2.${nl}${nl}## FAIL" "$(cat "$work/ws.summary")"
+check 'and the log says the findings are not uploaded to code scanning' 1 "$(grep -c 'its findings are not uploaded to code scanning' "$work/ws.log")"
+
+rrun v1.0.0 '' >/dev/null
+check 'a tag is used as given, with no lookup of the latest release' "0 release-tag=v1.0.0" \
+  "$(grep -c 'release view' "$work/rgh.log") $(grep '^release-tag=' "$work/ws.output")"
+rel_assets bom.json app.cdx.json witnyx-report.json
+rrun latest-release build/bom.json >/dev/null
+check 'the input sbom names the asset by its file name, and the report is not read' \
+  "release download v1.4.2 --repo acme/app --pattern bom.json --dir $work/witnyx-release/.download" \
+  "$(grep 'release download' "$work/rgh.log")"
+rrun latest-release '*.cdx.json' >/dev/null
+check 'a pattern that matches one asset works' "release-sbom-file=$relfile" "$(grep '^release-sbom-file=' "$work/ws.output")"
+rel_assets bom.cdx.json app.cdx.json witnyx-report.json
+check 'a pattern that matches two assets: the check could not run' \
+  "step=0${nl}result=error${nl}release-tag=v1.4.2${nl}release-sbom-file=${nl}exit-code=2" "$(rrun latest-release '*.cdx.json')"
+check 'and an error says so' 1 "$(r_errors | grep -c 'More than one asset of the release v1.4.2 matches \*.cdx.json')"
+check 'witnyx check does not run then' no "$(test -e "$work/args" && echo yes || echo no)"
+check 'the summary says that nothing was checked' 1 "$(grep -c '^Nothing was checked. More than one asset' "$work/ws.summary")"
+
+rel_assets witnyx-report.json
+check 'a release without its SBOM: the check could not run' "result=error exit-code=2" \
+  "$(rrun latest-release '' | grep -E '^(result|exit-code)=' | paste -sd' ' -)"
+check 'and the error shows the one-line fix' 1 \
+  "$(r_errors | grep -c 'The release v1.4.2 has no asset named app.cdx.json, so nothing was checked. Attach it and the JSON report to the release once: gh release upload v1.4.2 app.cdx.json witnyx-report.json. attach-to-release: true')"
+rel_assets app.cdx.json
+check 'a release without the report and no sbom: the check could not run' "result=error" "$(rrun latest-release '' | grep '^result=')"
+check 'and the error says how to attach both, or to set sbom' 1 \
+  "$(r_errors | grep -c 'has no asset named witnyx-report.json, so the SBOM to check is not known. Attach the SBOM and the JSON report to it once, for example: gh release upload v1.4.2 bom.json witnyx-report.json.*Or set sbom')"
+run_report=api.json
+rel_assets app.cdx.json api.json
+rrun latest-release '' >/dev/null
+check 'the report asset is named like report-file' 1 "$(grep -c -- '--pattern api.json' "$work/rgh.log")"
+run_report=witnyx-report.json
+rel_report_sbom=-
+rel_assets app.cdx.json witnyx-report.json
+rrun latest-release '' >/dev/null
+check 'a report that names no SBOM file: an error that says to set sbom' 1 "$(r_errors | grep -c 'names no SBOM file.*Set sbom')"
+unset rel_report_sbom
+rel_assets app.cdx.json witnyx-report.json
+rel_tag=
+check 'no release yet: the check could not run' "result=error" "$(rrun latest-release '' | grep '^result=')"
+check 'and the error says so' 1 "$(r_errors | grep -c 'acme/app has no published release that this job can read')"
+rel_tag=v1.4.2
+check 'a release-sbom that is no tag is refused, before any download' "result=error 0" \
+  "$(rrun -- '' | grep '^result=') $(grep -c 'release download' "$work/rgh.log")"
+check 'a release-sbom that is no tag is refused' 1 "$(rrun '--help' '' >/dev/null; r_errors | grep -c "release-sbom must be latest-release or a release tag, not '--help'")"
+
+# --- issue.sh, with a stand-in gh that keeps the issues in a folder ------------------------------------------
+mkdir -p "$work/issuebin"
+cat > "$work/issuebin/gh" <<'EOF'
+#!/usr/bin/env bash
+# Stand-in for gh api: the issues are JSON files in FAKE_ISSUES (N.json), each comment a file N.comment.K.
+# FAKE_LIST_FAIL refuses the list, FAKE_WRITE_FAIL every write, with its text as gh's message.
+echo "$*" >> "$FAKE_GH_LOG"
+store=$FAKE_ISSUES
+if [ "$1 $2" = 'api --paginate' ]; then
+  if [ -n "$FAKE_LIST_FAIL" ]; then echo "$FAKE_LIST_FAIL" >&2; exit 1; fi
+  # Two pages, as gh --paginate prints them: the newest issue first.
+  files=("$store"/*.json)
+  if [ -e "${files[0]}" ]; then
+    jq -s 'sort_by(-.number) | .[0:1]' "${files[@]}"
+    jq -s 'sort_by(-.number) | .[1:]' "${files[@]}"
+  else
+    echo '[]'
+  fi
+  exit 0
+fi
+method=$3
+path=$4
+shift 4
+if [ -n "$FAKE_WRITE_FAIL" ]; then echo "$FAKE_WRITE_FAIL" >&2; exit 1; fi
+args=()
+query=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f | -F)
+      key=${2%%=*}
+      value=${2#*=}
+      case "$value" in @*) value=$(cat "${value#@}") ;; esac
+      args+=(--arg "$key" "$value")
+      shift ;;
+    --jq) query=$2; shift ;;
+  esac
+  shift
+done
+case "$method $path" in
+  'POST repos/acme/app/issues')
+    n=1
+    for f in "$store"/*.json; do
+      if [ -e "$f" ]; then m=$(jq .number "$f"); if [ "$m" -ge "$n" ]; then n=$((m + 1)); fi; fi
+    done
+    jq -n --argjson n "$n" "${args[@]}" '{number: $n, state: "open", title: $title, body: $body, user: {login: "github-actions[bot]"}}' > "$store/$n.json"
+    if [ "$query" = .number ]; then echo "$n"; fi ;;
+  POST\ repos/acme/app/issues/*/comments)
+    n=${path#repos/acme/app/issues/}
+    n=${n%/comments}
+    k=$(find "$store" -name "$n.comment.*" | wc -l | tr -d ' ')
+    jq -n -r "${args[@]}" '$body' > "$store/$n.comment.$((k + 1))" ;;
+  PATCH\ repos/acme/app/issues/*)
+    n=${path#repos/acme/app/issues/}
+    jq "${args[@]}" '.title = $title | .body = $body | if $ARGS.named.state then .state = $ARGS.named.state | .state_reason = $ARGS.named.state_reason else . end' \
+      "$store/$n.json" > "$store/$n.tmp" && mv "$store/$n.tmp" "$store/$n.json" ;;
+  *) echo "unexpected: $method $path" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$work/issuebin/gh"
+
+f_log4j='{"id":"CVE-2021-44228","kind":"exploited","severity":"critical","status":"active","component":{"name":"log4j-core","version":"2.14.1","purl":"pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"},"details":{"kevDateAdded":"2021-12-10"},"fix":{"action":"upgrade","to":"2.17.1","files":[]},"docsUrl":"https://docs.witnyx.dev/findings/exploited"}'
+f_spring='{"id":"CVE-2022-22965","kind":"exploited","severity":"critical","status":"active","component":{"name":"spring-beans","version":"5.3.17","purl":"pkg:maven/org.springframework/spring-beans@5.3.17"},"details":{"kevDateAdded":"2022-04-04"},"fix":{"action":"upgrade","to":"5.3.18","files":[]},"docsUrl":"https://docs.witnyx.dev/findings/exploited"}'
+f_mal='{"id":"MAL-2025-1234","kind":"vulnerability","severity":"critical","status":"active","component":{"name":"example-pkg","version":"1.0.0","purl":"pkg:npm/example-pkg@1.0.0"},"details":{"malicious":true},"fix":{"action":"investigate","files":[]},"docsUrl":"https://docs.witnyx.dev/findings/vulnerability"}'
+f_plain='{"id":"GHSA-aaaa-bbbb-cccc","kind":"vulnerability","severity":"high","status":"active","component":{"name":"other","version":"1.0"},"details":{},"fix":{"action":"investigate","files":[]},"docsUrl":"https://docs.witnyx.dev/findings/vulnerability"}'
+status_of() { jq -c --arg s "$2" '.status = $s' <<< "$1"; }
+
+i_input=true
+i_event=schedule
+i_result=fail
+i_code=1
+i_tag=v1.4.2
+i_sbom=
+i_branch=main
+i_report=witnyx-report.json
+i_complete=true
+i_triggered='["exploited"]'
+i_list_fail=
+i_write_fail=
+rm -rf "$work/issues"
+mkdir -p "$work/issues"
+ireport() { # ireport FINDING...: this run's JSON report, with these findings
+  local list='[]'
+  if [ $# -gt 0 ]; then list=$(printf '%s\n' "$@" | jq -s -c '.'); fi
+  jq -n --argjson f "$list" --argjson c "$i_complete" --argjson t "$i_triggered" --arg s "$i_result" \
+    '{result: {status: $s, complete: $c, failOn: ["exploited"], triggeredBy: $t, exitCode: 1}, sbom: {path: "build/bom.json"}, findings: $f}' \
+    > "$work/ireport.json"
+}
+irun() { # irun: runs issue.sh after a check with the report of ireport, prints the step's status
+  rm -rf "$work/iws" "$work/itemp"
+  mkdir -p "$work/iws/$(dirname "$i_report")" "$work/itemp"
+  cp "$work/ireport.json" "$work/iws/$i_report"
+  : > "$work/iws.output"
+  : > "$work/iws.summary"
+  : > "$work/igh.log"
+  (cd "$work/iws" && PATH="$work/issuebin:$PATH" FAKE_ISSUES="$work/issues" FAKE_GH_LOG="$work/igh.log" \
+    FAKE_LIST_FAIL=$i_list_fail FAKE_WRITE_FAIL=$i_write_fail INPUT_ISSUE=$i_input INPUT_SBOM=$i_sbom \
+    INPUT_REPORT_FILE=$i_report CHECK_RESULT=$i_result CHECK_EXIT_CODE=$i_code RELEASE_TAG=$i_tag \
+    RELEASE_SBOM_FILE="${i_tag:+$work/witnyx-release/bom.json}" GITHUB_EVENT_NAME=$i_event GITHUB_REF_NAME=$i_branch \
+    GITHUB_WORKFLOW='Keep checking the latest release' GITHUB_RUN_ID=42 GITHUB_SERVER_URL=https://github.com \
+    GITHUB_REPOSITORY=acme/app RUNNER_TEMP="$work/itemp" GITHUB_OUTPUT="$work/iws.output" \
+    GITHUB_STEP_SUMMARY="$work/iws.summary" bash "$root/scripts/issue.sh" > "$work/iws.log" 2>&1)
+  echo "step=$?"
+}
+i_annotations() { grep '^::' "$work/iws.log"; }
+i_writes() { grep -c -- '--method' "$work/igh.log"; }
+i_calls() { wc -l < "$work/igh.log" | tr -d ' '; }
+i_out() { paste -sd' ' - < "$work/iws.output"; }
+issue_json() { jq -r "$2" "$work/issues/$1.json"; }
+comments() { find "$work/issues" -name "$1.comment.*" | wc -l | tr -d ' '; }
+last_comment() { cat "$work/issues/$1.comment.$(comments "$1")"; }
+rows() { issue_json "$1" .body | grep -c '^| \['; }
+state() { issue_json "$1" .body | tail -n 1; }
+
+ireport "$f_log4j"
+i_input=false
+check 'issue is off by default: no call to gh, no output' "step=0 0 " "$(irun) $(i_calls) $(i_out)"
+i_input=yes
+check 'issue takes only true or false' 1 "$(irun >/dev/null; i_annotations | grep -c "issue must be true or false, not 'yes'")"
+i_input=true
+for i_event in push pull_request release; do
+  check "a $i_event event writes no issue, with a warning, and calls no gh" "step=0 0 1" \
+    "$(irun) $(i_calls) $(i_annotations | grep -c "keeps the issue only on a scheduled or manual run.*this run is a $i_event event")"
+done
+i_event=schedule
+i_result=error
+check 'a check that could not run changes no issue' "step=0 0 " "$(irun) $(i_calls) $(i_out)"
+i_result=fail
+
+ireport "$f_plain" "$(status_of "$f_log4j" not_affected)"
+i_result=pass
+i_code=0
+check 'no finding and no issue: one list call and nothing written' "step=0 1 0 " "$(irun) $(i_calls) $(i_writes) $(i_out)"
+check 'the list asks for the issues of the token, open and closed' \
+  'api --paginate -X GET repos/acme/app/issues -f creator=github-actions[bot] -f state=all -f per_page=100' "$(cat "$work/igh.log")"
+check 'and the summary says so' 1 "$(grep -c 'No actively exploited or known malicious finding, so no issue was opened.' "$work/iws.summary")"
+
+i_result=fail
+i_code=1
+ireport "$f_log4j" "$f_mal" "$f_plain" "$(status_of "$f_spring" not_affected)"
+check 'the first finding opens one issue' "step=0 1 issue=1 carries-failure=true" "$(irun) $(i_writes) $(i_out)"
+check 'its title names the release' 'Witnyx: actively exploited or malicious component in release v1.4.2' "$(issue_json 1 .title)"
+check 'its first line is the marker' '<!-- witnyx/check:issue witnyx-report -->' "$(issue_json 1 .body | head -n 1)"
+check 'it names the release and the SBOM asset' 1 \
+  "$(issue_json 1 .body | grep -c "found components in release \*\*v1.4.2\*\* that need action now. It checked \`bom.json\`, the SBOM attached to the release, on $(date -u +%Y-%m-%d).")"
+check 'the exploited and the malicious finding are listed, not the others' 2 "$(rows 1)"
+check 'an exploited finding: its OSV link, the catalogue date, the component and the fix' \
+  "| [CVE-2021-44228](https://osv.dev/vulnerability/CVE-2021-44228): actively exploited, in CISA's catalogue since 2021-12-10 | \`log4j-core\` \`2.14.1\` | Upgrade to \`2.17.1\`. |" \
+  "$(issue_json 1 .body | grep '^| \[CVE')"
+check 'a malicious package: remove it' \
+  '| [MAL-2025-1234](https://osv.dev/vulnerability/MAL-2025-1234): known malicious package | `example-pkg` `1.0.0` | Remove it, and check the machines that installed it. |' \
+  "$(issue_json 1 .body | grep '^| \[MAL')"
+state_json() { state "$1" | sed -e 's/^<!-- witnyx\/check:state //' -e 's/ -->$//'; }
+check 'the last line is the state: what was checked and the findings listed' \
+  '{"checked":"release v1.4.2","findings":["CVE-2021-44228 pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1","MAL-2025-1234 pkg:npm/example-pkg@1.0.0"]}' \
+  "$(state_json 1 | jq -c .)"
+check 'with no > or - that could end the comment' 0 "$(state_json 1 | grep -c -e '-' -e '>')"
+check 'the body links the run' 1 "$(issue_json 1 .body | grep -c '\[this run\](https://github.com/acme/app/actions/runs/42)')"
+check 'no comment on a new issue' 0 "$(comments 1)"
+check 'the summary links the issue' 1 "$(grep -c 'Opened an issue for 2 .*\[Issue #1\](https://github.com/acme/app/issues/1)' "$work/iws.summary")"
+check 'no annotation when all went well' '' "$(i_annotations)"
+
+check 'the same findings again: nothing written, and the issue still carries them' "step=0 0 issue=1 carries-failure=true" \
+  "$(irun) $(i_writes) $(i_out)"
+check 'the summary says no change' 1 "$(grep -c 'No change since the issue was last written' "$work/iws.summary")"
+
+i_triggered='["exploited","critical"]'
+ireport "$f_log4j" "$f_mal" "$f_plain" "$(status_of "$f_spring" not_affected)"
+check 'another rule triggered too: the issue does not carry the failure' "step=0 issue=1" "$(irun) $(i_out)"
+i_triggered='["exploited"]'
+
+ireport "$f_log4j" "$f_mal" "$f_spring"
+check 'a new finding: one comment, then the edit' "step=0 2 1 3" "$(irun) $(i_writes) $(comments 1) $(rows 1)"
+check 'the comment comes first, so a failed edit never loses it' 'POST PATCH' \
+  "$(grep -- '--method' "$work/igh.log" | cut -d' ' -f3 | paste -sd' ' -)"
+check 'the comment names the new finding, and links the run' \
+  "**New:**|| Finding | Component | What to do ||[CVE-2022-22965](https://osv.dev/vulnerability/CVE-2022-22965): actively exploited|[This run](https://github.com/acme/app/actions/runs/42)" \
+  "$(last_comment 1 | grep -o -e '^\*\*New:\*\*' -e '^| Finding | Component | What to do |' -e '\[CVE-2022-22965\]([^)]*): actively exploited' -e '\[This run\](.*)' | paste -sd'|' -)"
+check 'the issue stays open' open "$(issue_json 1 .state)"
+
+ireport "$f_log4j" "$f_spring"
+irun >/dev/null
+check 'a finding gone: one comment that says it is no longer listed' 1 \
+  "$(last_comment 1 | grep -c '^- \[MAL-2025-1234\](https://osv.dev/vulnerability/MAL-2025-1234) in `pkg:npm/example-pkg@1.0.0`: no longer listed by the data sources.$')"
+check 'and the issue lists the rest' "2 2 open" "$(comments 1) $(rows 1) $(issue_json 1 .state)"
+
+ireport "$(status_of "$f_spring" not_affected)" "$f_log4j"
+irun >/dev/null
+check 'a finding assessed not affected: the comment says so' 1 \
+  "$(last_comment 1 | grep -c 'CVE-2022-22965.* in `pkg:maven/org.springframework/spring-beans@5.3.17`: assessed not affected in `.witnyx.yml`.')"
+
+i_tag=v1.4.3
+irun >/dev/null
+check 'a newer release with the same finding: a comment, and the title moves' \
+  "Now checking release **v1.4.3**.|**Still found:**|- [CVE-2021-44228](https://osv.dev/vulnerability/CVE-2021-44228) in \`pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1\`|Witnyx: actively exploited or malicious component in release v1.4.3" \
+  "$(last_comment 1 | grep -e '^Now' -e '^\*\*Still' -e '^- ' | paste -sd'|' -)|$(issue_json 1 .title)"
+
+i_tag=v1.4.4
+ireport "$f_log4j" "$f_mal"
+irun >/dev/null
+ireport "$f_mal"
+i_tag=v1.4.5
+irun >/dev/null
+check 'a finding fixed in a newer release: the comment says it is not in that release' 1 \
+  "$(last_comment 1 | grep -c 'CVE-2021-44228.*: not in release \*\*v1.4.5\*\*.')"
+
+i_complete=false
+i_result=incomplete
+i_code=0
+ireport
+check 'an incomplete check that finds nothing: the issue is left as it is' "step=0 0 open" \
+  "$(irun) $(i_writes) $(issue_json 1 .state)"
+check 'and still carries the finding' 'issue=1' "$(i_out)"
+ireport "$f_spring"
+irun >/dev/null
+check 'an incomplete check that finds something new adds it, and keeps the other' "2 open" "$(rows 1) $(issue_json 1 .state)"
+check 'the finding it could not check is kept, and said to be' 1 \
+  "$(issue_json 1 .body | grep -c '^| \[MAL-2025-1234\](https://osv.dev/vulnerability/MAL-2025-1234): listed by an earlier check | `pkg:npm/example-pkg@1.0.0` | This run could not check it')"
+i_complete=true
+i_result=fail
+i_code=1
+
+ireport "$f_mal"
+irun >/dev/null
+ireport
+i_result=pass
+i_code=0
+before=$(comments 1)
+check 'the last finding gone: the issue is closed, with a comment' "step=0 closed completed $((before + 1))" \
+  "$(irun) $(issue_json 1 .state) $(issue_json 1 .state_reason) $(comments 1)"
+check 'the comment says why' 1 "$(last_comment 1 | grep -c '^No actively exploited or known malicious component is left, so this issue is closed.$')"
+check 'the text says none is left, and the state lists none' "1 0" \
+  "$(issue_json 1 .body | grep -c 'found no actively exploited or known malicious component, so this issue is closed') $(rows 1)"
+check 'the step names no issue then' '' "$(i_out)"
+check 'a closed issue and still nothing: nothing written' 0 "$(irun >/dev/null; i_writes)"
+
+i_result=fail
+i_code=1
+ireport "$f_mal"
+before=$(comments 1)
+check 'a closed issue and a new finding: reopened, with one comment' "step=0 open reopened $((before + 1)) issue=1 carries-failure=true" \
+  "$(irun) $(issue_json 1 .state) $(issue_json 1 .state_reason) $(comments 1) $(i_out)"
+check 'the comment says why' 1 "$(last_comment 1 | grep -c '^Reopened: a finding that this issue did not list appeared.$')"
+
+# A person closes the issue while the finding remains.
+jq '.state = "closed" | .state_reason = "not_planned"' "$work/issues/1.json" > "$work/issues/1.tmp" && mv "$work/issues/1.tmp" "$work/issues/1.json"
+before=$(comments 1)
+check 'closed by a person while findings remain: one comment, and it stays closed' \
+  "step=0 closed $((before + 1)) issue=1 carries-failure=true" "$(irun) $(issue_json 1 .state) $(comments 1) $(i_out)"
+check 'the comment records it, and says what reopens it' 1 \
+  "$(last_comment 1 | grep -c 'This issue was closed while release \*\*v1.4.5\*\* still has the findings it lists.*only a finding that it does not list reopens it')"
+check 'the state notes it' 1 "$(state 1 | grep -c '"noted":"closed"')"
+check 'the next run writes nothing, and the job is still green' "step=0 0 issue=1 carries-failure=true" "$(irun) $(i_writes) $(i_out)"
+ireport "$f_mal" "$f_log4j"
+irun >/dev/null
+check 'a new finding reopens it, and clears the note' "open 0" "$(issue_json 1 .state) $(state 1 | grep -c noted)"
+
+# Which issue is the Action's.
+rm -rf "$work/issues"
+mkdir -p "$work/issues"
+jq -n '{number: 1, state: "open", title: "x", user: {login: "someone"}, body: "<!-- witnyx/check:issue witnyx-report -->\nhello"}' > "$work/issues/1.json"
+jq -n '{number: 2, state: "open", title: "x", user: {login: "github-actions[bot]"}, body: "Before.\n<!-- witnyx/check:issue witnyx-report -->"}' > "$work/issues/2.json"
+jq -n '{number: 3, state: "open", title: "x", user: {login: "github-actions[bot]"}, body: "<!-- witnyx/check:issue witnyx-report -->", pull_request: {}}' > "$work/issues/3.json"
+ireport "$f_log4j"
+check 'an issue with the marker from someone else, the marker below the first line, or a pull request: ignored' \
+  "step=0 issue=4 carries-failure=true" "$(irun) $(i_out)"
+check 'those issues are not changed' "hello 0 0 0" \
+  "$(issue_json 1 .body | tail -n 1) $(comments 1) $(comments 2) $(comments 3)"
+i_report=out/api.json
+check 'another report-file keeps its own issue' "step=0 issue=5 carries-failure=true <!-- witnyx/check:issue api -->" \
+  "$(irun) $(i_out) $(issue_json 5 .body | head -n 1)"
+i_report=witnyx-report.json
+check 'two of the bot'"'"'s issues with the marker: the oldest is kept, and the summary says so' "issue=4 1" \
+  "$(cp "$work/issues/4.json" "$work/issues/6.json"; jq '.number = 6' "$work/issues/6.json" > "$work/issues/6.tmp"; mv "$work/issues/6.tmp" "$work/issues/6.json"; irun >/dev/null; i_out | cut -d' ' -f1) $(grep -c 'Issues #6 also carry the marker; only #4 is kept' "$work/iws.summary")"
+rm -f "$work/issues/6.json"
+jq '.body |= sub("witnyx/check:state .* -->$"; "witnyx/check:state not json -->")' "$work/issues/4.json" > "$work/issues/4.tmp" && mv "$work/issues/4.tmp" "$work/issues/4.json"
+irun >/dev/null
+check 'a state that cannot be read: every finding counts as new' "1 1" \
+  "$(comments 4) $(last_comment 4 | grep -c '^\*\*New:\*\*')"
+
+# What is listed.
+rm -rf "$work/issues"
+mkdir -p "$work/issues"
+ireport "$(status_of "$f_log4j" pending_review)"
+irun >/dev/null
+check 'a finding waiting for an approval is listed, and said to be' 1 \
+  "$(issue_json 1 .body | grep -c "^| \[CVE-2021-44228\].*Upgrade to \`2.17.1\`. A \"not affected\" entry for it waits for a person's approval. |$")"
+hostile='{"id":"CVE-1 <img src=x>","kind":"exploited","severity":"critical","status":"active","component":{"name":"a`|b @someone <script>","version":"1\n2","purl":"pkg:npm/x"},"details":{"kevDateAdded":"soon"},"fix":{"action":"upgrade","to":"`2`","files":[]},"docsUrl":"x"}'
+rm -rf "$work/issues"
+mkdir -p "$work/issues"
+ireport "$hostile"
+irun >/dev/null
+check 'text from outside stays in code spans, without what could break out' \
+  '| `CVE-1 img src=x`: actively exploited | `ab @someone script` `12` | Upgrade to `2`. |' "$(issue_json 1 .body | grep '^| `CVE')"
+# jq's $ also matches before a last line break: an id or a date that ends in one is not trusted as a link or a date.
+trailing=$(jq -c '.id = "CVE-2\n" | .details.kevDateAdded = "2022-04-04\n"' <<< "$hostile")
+rm -rf "$work/issues"
+mkdir -p "$work/issues"
+ireport "$trailing"
+irun >/dev/null
+check 'an id or a date that ends in a line break is not linked or named' \
+  '| `CVE-2`: actively exploited | `ab @someone script` `12` | Upgrade to `2`. |' "$(issue_json 1 .body | grep '^| `CVE')"
+many=()
+for n in $(seq 1 60); do many+=("$(jq -c --arg n "$n" '.id = "CVE-2099-\($n)" | .component.purl += "-\($n)"' <<< "$f_log4j")"); done
+rm -rf "$work/issues"
+mkdir -p "$work/issues"
+ireport "${many[@]}"
+irun >/dev/null
+check 'a long list stops at 50 rows, and says how many more' "50 1" \
+  "$(issue_json 1 .body | grep -c '^| \[CVE-2099') $(issue_json 1 .body | grep -c '^And 10 more, in the run.s JSON report.$')"
+
+# Without release-sbom: the SBOM file on the branch.
+rm -rf "$work/issues"
+mkdir -p "$work/issues"
+i_tag=
+ireport "$f_log4j"
+irun >/dev/null
+check 'without release-sbom, the title names the SBOM file and the branch' \
+  'Witnyx: actively exploited or malicious component in bom.json on main' "$(issue_json 1 .title)"
+check 'and so does the text' 1 "$(issue_json 1 .body | grep -c 'found components in `bom.json` on the branch `main` that need action now. It checked them on')"
+i_branch=dev
+irun >/dev/null
+check 'another branch counts as a change' 'Now checking `bom.json` on the branch `dev`.' "$(last_comment 1 | head -n 1)"
+i_branch=main
+i_sbom=sboms/app.cdx.json
+irun >/dev/null
+check 'the input sbom names the file' 'Witnyx: actively exploited or malicious component in app.cdx.json on main' "$(issue_json 1 .title)"
+i_sbom=
+i_tag=v1.4.2
+
+# Failures.
+rm -rf "$work/issues"
+mkdir -p "$work/issues"
+i_write_fail='HTTP 403: Resource not accessible by integration (https://api.github.com/repos/acme/app/issues)'
+check 'a 403: the step stays green, with a warning that names the permission, and no output' "step=0 1 " \
+  "$(irun) $(i_annotations | grep -c 'The issue could not be opened: the job needs the permission issues: write.') $(i_out)"
+i_write_fail='HTTP 410: Issues are disabled for this repo (https://api.github.com/repos/acme/app/issues)'
+check 'a 410: issues are turned off' 1 "$(irun >/dev/null; i_annotations | grep -c 'issues are turned off in acme/app')"
+i_write_fail=
+i_list_fail='HTTP 502: Bad Gateway'
+check 'a list that fails: a warning with gh'"'"'s message, and nothing written' "step=0 1 0" \
+  "$(irun) $(i_annotations | grep -c 'could not be listed, so no issue was written: HTTP 502: Bad Gateway') $(i_writes)"
+i_list_fail=
+i_report="witnyx-report.json${nl}issue=1"
+check 'a line break in report-file: a warning, no call to gh and no output' "step=0 1 0 0" \
+  "$(irun 2>/dev/null) $(i_annotations | grep -c 'must be one line each') $(i_calls) $(wc -l < "$work/iws.output" | tr -d ' ')"
+i_report='my report.json'
+check 'a report-file name that cannot go in the marker: a warning' 1 \
+  "$(irun >/dev/null; i_annotations | grep -c "report-file's name must be letters, digits")"
+i_report=witnyx-report.json
+
+# --- The Action's last step ---------------------------------------------------------------------------------
+# Its script, taken from action.yml as it is, run with the outputs of the steps before it.
+awk '/- name: End the job with the check.s exit code/ { found = 1 } found && /run: \|/ { body = 1; next }
+  body { if ($0 !~ /^        /) exit; print substr($0, 9) }' "$root/action.yml" > "$work/end.sh"
+end_step() { # end_step EXIT_CODE CARRIES ISSUE: prints its exit code and its annotation
+  EXIT_CODE=$1 RESULT=fail CARRIES=$2 ISSUE=$3 bash "$work/end.sh" 2>&1
+  echo "exit=$?"
+}
+check 'the last step: green when the issue carries the failure' \
+  "::notice title=Witnyx::The actively exploited or known malicious findings are listed in issue #7, so the job does not fail on them.${nl}exit=0" \
+  "$(end_step 1 true 7)"
+check 'red when it does not' 'exit=1' "$(end_step 1 '' '' | tail -n 1)"
+check 'red when the check could not run, whatever the issue' 'exit=2' "$(end_step 2 true 7 | tail -n 1)"
+check 'red without an issue number' 'exit=1' "$(end_step 1 true '' | tail -n 1)"
+check 'green when the check passed' 'exit=0' "$(end_step 0 '' '')"
 
 if [ "$failures" -gt 0 ]; then
   echo "run-tests: $failures failed"
