@@ -36,6 +36,31 @@ annotation() {
   echo "::$2 title=$1::$message"
 }
 
+# config_file ARGS: the configuration file that witnyx check reads, from the workspace root: the --config in ARGS
+# (the input args, split on spaces), else .witnyx.yml.
+config_file() {
+  local config=.witnyx.yml extra=() i
+  if [ -n "${1:-}" ]; then read -r -a extra <<< "$1"; fi
+  for ((i = 0; i < ${#extra[@]}; i++)); do
+    case "${extra[i]}" in
+      --config) config=${extra[i + 1]:-} ;;
+      --config=*) config=${extra[i]#--config=} ;;
+    esac
+  done
+  printf '%s\n' "$config"
+}
+
+# md_code VALUE: outside text as a Markdown code span, without what could end the span, break a table or start HTML,
+# as issue.jq writes it; nothing when nothing is left. A mention inside a code span notifies nobody.
+md_code() {
+  local value
+  value=$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177`|<>')
+  value=${value#"${value%%[! ]*}"}
+  value=${value%"${value##*[! ]}"}
+  # shellcheck disable=SC2016 # the backticks are Markdown, not a command
+  if [ -n "$value" ]; then printf '`%s`\n' "$value"; fi
+}
+
 # version_at_least TAG MIN: true when the Witnyx release TAG (v0.3.1, or v0.2.0-rc.1) is version MIN (0.2.0) or
 # later. Only the numbers count, so a pre-release counts as its version; a TAG that is no version is never enough.
 version_at_least() {

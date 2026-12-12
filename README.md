@@ -50,7 +50,7 @@ Pin the Action to a full commit SHA, with the version in a comment, as you pin e
 | `cache` | `true` | Keep the downloaded public data in the Actions cache, saved once a day. |
 | `verify-signature` | `auto` | Check the Sigstore signature of the release's `SHA256SUMS`. Unless it is `false`, the Action installs `cosign` (a pinned `sigstore/cosign-installer`) when it is not on the PATH. `auto`: check; if `cosign` cannot be installed, check the SHA-256 only, with a warning. `true`: fail then. `false`: never check, install nothing. |
 | `baseline` | | Compare the run with the SBOM and JSON report attached to a release of your repository: `latest-release` or a tag. Empty: nothing is compared. See below. |
-| `pr-comment` | `true` | With `baseline`, on a pull request, also post the diff as one comment that later runs update. Needs `pull-requests: write`. |
+| `pr-comment` | `true` | With `baseline`, on a pull request, also post the diff as one comment that later runs update, with the "not affected" entries the pull request adds or changes. Needs `pull-requests: write`. |
 | `attach-to-release` | `false` | On a release event or the push of a tag, attach the SBOM, the JSON and HTML reports and the OpenVEX document to that release. Needs `contents: write`. See below. |
 | `vex-author` | | With `attach-to-release`, who issues the OpenVEX document of your approved "not affected" entries, such as `Example Corp PSIRT`. It is published. Empty: no OpenVEX document. |
 | `release-sbom` | | Check the SBOM attached to a release of your repository instead of one in the workspace: `latest-release` or a tag. Nothing is uploaded to code scanning. See below. |
@@ -220,6 +220,8 @@ It needs the SBOM and the JSON report of each release, attached to the release u
 
 with `pull-requests: write` in the job's `permissions` for the comment. Pull requests from forks never get that permission; their diff stays in the run's summary. Nothing here fails the job: a release without the files, a Witnyx version without `diff`, or a comment that cannot be written is a warning.
 
+When a pull request adds or changes "not affected" entries in `.witnyx.yml` (or the file that `--config` in `args` names), the comment and the summary list them first: each entry's ID and component, whether it was added or changed, and who approved it. An approval written in that pull request is marked, and so is one given before a change to its entry. The Action compares the file with the base branch's copy, which it reads with the job's token. When it cannot read an entry, for example one in YAML's flow style, it asks for a review of every change to them.
+
 A finding in the diff is as it was when its report was written, so "new" means new since the release's report, not always caused by the pull request. A diff does not say whether a release is a substantial modification under the EU Cyber Resilience Act; that is a legal call.
 
 ## What it checks before it runs anything
@@ -230,7 +232,7 @@ Runners: Linux x64 and ARM64, macOS on Apple silicon, Windows x64.
 
 ## Things to know
 
-- **Approvals live in your repository.** A "not affected" entry in `.witnyx.yml` counts only once a person has approved it, and that approval is only as trustworthy as the review of the change to `.witnyx.yml`. Protect that file as you protect your code: review every change to it.
+- **Approvals live in your repository.** A "not affected" entry in `.witnyx.yml` counts only once a person has approved it, and that approval is only as trustworthy as the review of the change to `.witnyx.yml`. Protect that file as you protect your code: review every change to it. With `baseline`, the pull-request comment lists the entries each pull request adds or changes.
 - **SARIF locations.** The Action checks from the workspace root and refuses `--repo-dir` in `args`, so every location in the SARIF report is relative to the repository root, as code scanning expects. For a project in a subfolder, pass its SBOM with `sbom`.
 - **Private repositories.** Code scanning needs GitHub Code Security on a private repository. Without it, set `upload-sarif: false`.
 - **Your account's default SECURITY.md.** A repository with no SECURITY.md of its own (in `.github/`, the root or `docs/`) gets the one in the public `.github` repository of its owner, and GitHub shows that one on the Security tab. With Witnyx 0.5.0 or later, the Action looks for it there with the job's token, which needs no extra permission, and passes its address to `witnyx check` as `--security-md-url`. So such a repository is no longer reported for a missing SECURITY.md. If the file cannot be read, the report says it was not checked, as a note, not a finding. A `--security-md-url` in `args` is used instead.

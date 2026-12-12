@@ -43,7 +43,7 @@ inputs:
     description: Compare the run with the SBOM and JSON report attached to a release of this repository, latest-release or a tag (witnyx diff). Empty, nothing is compared.
     default: ''
   pr-comment:
-    description: With baseline, on a pull request, also post the diff as one comment that later runs update (needs pull-requests write).
+    description: With baseline, on a pull request, also post the diff as one comment that later runs update, with the "not affected" entries the pull request adds or changes (needs pull-requests write).
     default: 'true'
   attach-to-release:
     description: On a release event or the push of a tag, attach the SBOM, the JSON and HTML reports and, with vex-author and approved entries, the OpenVEX document to that release, draft or published (needs contents write). Other events attach nothing, with a warning.
@@ -160,6 +160,7 @@ runs:
         INPUT_PR_COMMENT: ${{ inputs.pr-comment }}
         INPUT_SBOM: ${{ steps.run.outputs.release-sbom-file || inputs.sbom }}
         INPUT_REPORT_FILE: ${{ inputs.report-file }}
+        INPUT_ARGS: ${{ inputs.args }}
         RELEASE_TAG: ${{ steps.run.outputs.release-tag }}
         GH_TOKEN: ${{ github.token }}
       run: bash "$GITHUB_ACTION_PATH/scripts/diff.sh"

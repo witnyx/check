@@ -121,18 +121,9 @@ fi
 # the SBOM; it runs only when the config holds an approvedBy with a value (not "", '', null or ~), outside a
 # comment line, so that a repository without approvals sees no warning about it. The config is .witnyx.yml, or
 # the --config in args.
-config=.witnyx.yml
+config=$(config_file "${INPUT_ARGS:-}")
 config_args=()
-extra=()
-if [ -n "${INPUT_ARGS:-}" ]; then read -r -a extra <<< "$INPUT_ARGS"; fi
-for ((i = 0; i < ${#extra[@]}; i++)); do
-  case "${extra[i]}" in
-    --config) config=${extra[i + 1]:-} ;;
-    --config=*) config=${extra[i]#--config=} ;;
-    *) continue ;;
-  esac
-  config_args=(--config "$config")
-done
+if [ "$config" != .witnyx.yml ]; then config_args=(--config "$config"); fi
 vex=
 unset_value='approvedBy:[[:space:]]*(""|'"''"'|~|null|Null|NULL)[[:space:]]*(#.*)?$'
 if [ -n "$config" ] && [ -f "$config" ] && grep -Eq 'approvedBy:[[:space:]]*[^[:space:]#]' \
