@@ -1,109 +1,165 @@
-# Compares the "not affected" entries of two versions of the Witnyx configuration: the base branch's (the first file,
-# empty when the pull request adds the file) and the pull request's (the second). Prints the Markdown section that
-# lists the entries the pull request adds or changes, or nothing when it adds or changes none. -v config=NAME names
-# the file in the text.
+# Compares the "not affected" entries of two versions of the Witnyx configuration: the base commit's (the first file,
+# empty when the base has none) and the pull request's (the second). Prints the Markdown section that lists the
+# entries the pull request adds or changes, or nothing when it adds or changes none. -v config=NAME names the file in
+# the text. Run it with LC_ALL=C: it reads bytes.
 #
-# It reads YAML's block style, as witnyx init, propose_not_affected and vex import write it: notAffected: at the start
-# of a line, then one "- " item per entry, with one "key: value" on each line. An entry is changed when one of its
-# keys or values changed, comments aside; its id and component name it. When a file writes notAffected in a way it
-# cannot read, such as [{...}], it prints nothing and exits with 2: then a person reviews the whole change.
+# A reviewer trusts this list, so it reads only the YAML that witnyx init, propose_not_affected and vex import write,
+# and nothing that YAML could read another way. The document's keys start their lines, as plain keys. notAffected:
+# holds one "- " item per entry, and every line of an entry is one plain key, at one indentation, with a value that
+# is plain, quoted on that line, or a | or > block. Anything else exits with 2, and then a person reviews the whole
+# change: a quoted key, an alias, an anchor, a tag, flow style, a value over several lines, a key twice, a document
+# that does not start its keys at the start of a line, a control character, or a byte YAML 1.1 reads as a line break
+# (CR, NEL, LS or PS) inside a line. An entry is changed when one of its keys or values changed, comments aside; its
+# id and component name it.
 #
 # Text from the files goes in code spans, cleaned as md_code in lib.sh and issue.jq clean it.
 
-BEGIN { max = 30 }
+BEGIN {
+  max = 30
+  BAD = "\001"
+}
 
 function clean(v) {
-  gsub(/[[:cntrl:]`|<>]/, "", v)
+  gsub(/[\001-\037\177`|<>]/, "", v)
   sub(/^ +/, "", v)
   sub(/ +$/, "", v)
   return v
 }
 
-# code(V): V in a code span, cut at 200 characters so that 30 rows stay far below a comment's limit.
+# code(V): V in a code span, cut at 200 bytes, and at a whole UTF-8 character, so that 30 rows stay far below a
+# comment's limit.
 function code(v) {
   v = clean(v)
-  if (length(v) > 200) v = substr(v, 1, 199) "…"
+  if (length(v) > 200) {
+    v = substr(v, 1, 199)
+    sub(/[\300-\377][\200-\277]*$/, "", v)
+    v = v "…"
+  }
   return v == "" ? "" : "`" v "`"
 }
 
-# value(V): a scalar as YAML reads it, near enough: without its quotes or a trailing comment; "" for null.
-function value(v,   q, i) {
+# scalar(V): the value after "key:" as YAML reads it, or BAD when YAML could read it as more than one line of text:
+# "" for none or null, a quoted value without its quotes, a plain one without a trailing comment, the header of a
+# block. Sets block when V starts a | or > block.
+function scalar(v,   q, rest) {
+  block = 0
   sub(/^[ \t]+/, "", v)
+  if (v == "" || v ~ /^#/) return ""
   q = substr(v, 1, 1)
   if (q == "\"" || q == "'") {
-    i = index(substr(v, 2), q)
-    return i > 0 ? substr(v, 2, i - 1) : substr(v, 2)
+    # Closed on this line, with nothing after it but a comment. The text stays as written, escapes and all: a change
+    # to it is a change, and the table shows what a person can check.
+    if (!(q == "\"" ? match(v, /^"([^"\\]|\\.)*"/) : match(v, /^'([^']|'')*'/))) return BAD
+    rest = substr(v, RLENGTH + 1)
+    if (rest !~ /^([ \t]+(#.*)?)?$/) return BAD
+    return substr(v, 2, RLENGTH - 2)
   }
-  if (v ~ /^#/) return ""
   if (match(v, /[ \t]#/)) v = substr(v, 1, RSTART - 1)
   sub(/[ \t]+$/, "", v)
+  if (v ~ /^[|>]/) {
+    if (v !~ /^[|>][-+0-9]*$/) return BAD
+    block = 1
+    return v
+  }
+  if (v ~ /^[][,{}&*!%@`]/ || v ~ /^[-?:]([ \t]|$)/ || v ~ /:([ \t]|$)/) return BAD
   if (v == "~" || v == "null" || v == "Null" || v == "NULL") return ""
   return v
 }
 
-# field(BODY, COLUMN): one line of the current entry, without its indentation and its "- "; COLUMN is where BODY
-# starts. A key whose value is | or > starts a block scalar: the lines indented below it are its text.
-function field(body, column,   key) {
-  if (body == "" || body ~ /^#/) return
-  if (match(body, /^[A-Za-z_][A-Za-z0-9_]*[ \t]*:([ \t]|$)/)) {
-    key = substr(body, 1, RLENGTH)
-    sub(/[ \t]*:[ \t]*$/, "", key)
-    body = value(substr(body, RLENGTH + 1))
-    if (body ~ /^[|>][-+0-9]*$/) scalar = column
-    fp[side, k] = fp[side, k] SUBSEP key "=" body
-    if (key == "id") id[side, k] = body
-    else if (key == "component") comp[side, k] = body
-    else if (key == "approvedBy") by[side, k] = body
-    else if (key == "approvedOn") on[side, k] = body
-  } else {
-    fp[side, k] = fp[side, k] SUBSEP value(body)
+# field(BODY, COLUMN): one line of the current entry, from its key on; COLUMN is where the key starts.
+function field(body, column,   key, v) {
+  if (!match(body, /^[A-Za-z_][A-Za-z0-9_]*[ \t]*:([ \t]|$)/)) {
+    bad = 1
+    return
   }
+  key = substr(body, 1, RLENGTH)
+  sub(/[ \t]*:[ \t]*$/, "", key)
+  v = scalar(substr(body, RLENGTH + 1))
+  if (v == BAD || (side, k, key) in has) {
+    bad = 1
+    return
+  }
+  has[side, k, key] = 1
+  if (block) inside = column
+  fp[side, k] = fp[side, k] SUBSEP key "=" v
+  if (key == "id") id[side, k] = v
+  else if (key == "component") comp[side, k] = v
+  else if (key == "approvedBy") by[side, k] = v
+  else if (key == "approvedOn") on[side, k] = v
 }
 
 FNR == 1 {
   side = FILENAME == ARGV[1] ? "base" : "head"
+  started = 0
   inblock = 0
   indent = -1
+  column = -1
   k = 0
-  scalar = -1
+  inside = -1
 }
 
 {
   line = $0
   sub(/\r$/, "", line)
-  if (line ~ /^[ \t]*(#.*)?$/) next
-  if (line ~ /^(---|\.\.\.)([ \t]|$)/) {
-    inblock = 0
+  if (line ~ /[\001-\010\013-\037\177]/ || line ~ /\302\205|\342\200[\250\251]/) {
+    bad = 1
     next
   }
-  if (line ~ /^[^ \t-]/) {
-    # A key at the start of a line ends the list before it.
+  if (line ~ /^[ \t]*(#.*)?$/) next
+  if (line ~ /^ *\t/ || line ~ /^\.\.\.([ \t]|$)/) {
+    bad = 1
+    next
+  }
+  if (line ~ /^---([ \t]|$)/) {
+    if (started || line !~ /^---[ \t]*(#.*)?$/) bad = 1
+    next
+  }
+  match(line, /^ */)
+  depth = RLENGTH
+  if (depth == 0 && line !~ /^-/) {
+    # A key of the document; it ends the list before it.
+    started = 1
     inblock = 0
-    if (line ~ /^notAffected[ \t]*:/) {
-      if (seen[side]++) bad = 1
-      sub(/^notAffected[ \t]*:/, "", line)
-      line = value(line)
-      if (line == "") inblock = 1
-      else if (line != "[]") bad = 1
+    if (!match(line, /^[A-Za-z_][A-Za-z0-9_]*[ \t]*:([ \t]|$)/)) {
+      bad = 1
+      next
+    }
+    key = substr(line, 1, RLENGTH)
+    sub(/[ \t]*:[ \t]*$/, "", key)
+    if ((side, key) in top) bad = 1
+    top[side, key] = 1
+    if (key == "notAffected") {
+      rest = substr(line, RLENGTH + 1)
+      if (rest ~ /^[ \t]*\[\][ \t]*(#.*)?$/) next
+      v = scalar(rest)
+      if (v == "" && !block) inblock = 1
+      else bad = 1
     }
     next
   }
+  if (!started) {
+    bad = 1
+    next
+  }
   if (!inblock) next
-  match(line, /^[ \t]*/)
-  depth = RLENGTH
-  if (scalar >= 0 && depth > scalar) {
+  if (inside >= 0 && depth > inside) {
     fp[side, k] = fp[side, k] SUBSEP substr(line, depth + 1)
     next
   }
-  scalar = -1
-  if (substr(line, depth + 1) ~ /^-([ \t]|$)/ && (indent < 0 || depth == indent)) {
-    indent = depth
+  inside = -1
+  if (substr(line, depth + 1) ~ /^-/) {
+    if (indent < 0) indent = depth
+    if (depth != indent || !match(substr(line, depth + 1), /^- +/)) {
+      bad = 1
+      next
+    }
     k = ++n[side]
-    field(substr(line, depth + 3), depth + 2)
+    column = depth + RLENGTH
+    field(substr(line, column + 1), column)
     next
   }
-  if (k == 0) {
-    # Something other than a list under notAffected:.
+  if (k == 0 || depth != column) {
+    # Not a list of entries under notAffected:, or a line that is not one key of the entry.
     bad = 1
     next
   }
