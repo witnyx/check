@@ -22,64 +22,62 @@ json="$RUNNER_TEMP/witnyx-diff.json"
 # annotate LEVEL MESSAGE: a notice or warning on the run's page.
 annotate() { annotation "Witnyx diff" "$1" "$2"; }
 
-# cannot_tell CONFIG: the section for a pull request that changes the configuration in a way not_affected_section
-# cannot read.
+# cannot_tell CONFIG: the section for a pull request whose changes to the configuration not_affected_section cannot
+# read.
 cannot_tell() {
   echo '### "Not affected" entries changed in this pull request'
   echo
-  echo "This pull request changes $(md_code "$1"), and Witnyx could not tell which \"not affected\" entries it adds or changes. An entry counts only once a person has approved it: review every change to the entries in \`notAffected\`."
+  echo "Witnyx could not tell whether this pull request adds or changes \"not affected\" entries in $(md_code "$1"). An entry counts only once a person has approved it: review every change to the entries in \`notAffected\`, and to the file."
 }
 
-# not_affected_section PR: the Markdown section that lists the "not affected" entries that pull request PR adds or
-# changes in the configuration witnyx check read (issue #1), since an approval there is only as trustworthy as the
-# review of that change. Prints nothing when the pull request leaves them as they are. The pull request's version is
-# the workspace's file; the base branch's is read from GitHub at the base commit. Never fails: what cannot be read is
-# a warning, written to file descriptor 3, or the section that asks for a review of every entry.
+# not_affected_section: the Markdown section that lists the "not affected" entries the pull request adds or changes
+# in the configuration witnyx check read (issue #1), since an approval there is only as trustworthy as the review of
+# that change. Prints nothing when it leaves them as they are. The workspace's file is compared with the base
+# commit's, read from GitHub, rather than with the pull request's list of files: that list stops at 3,000 files, may
+# already show a later push, and does not show a change made through a link. A file the base commit lacks counts as
+# all new. Never fails: what cannot be read is the section that asks for a review of every entry, with a warning on
+# file descriptor 3 when something failed.
 not_affected_section() {
-  local pr=$1 config path files status before sha url base head err found
+  local config path parts part name sha url base head err
   config=$(config_file "${INPUT_ARGS:-}")
   path=${config//\\//}
   while [[ "$path" == ./* ]]; do path=${path#./}; done
-  # Only a file in the repository can be found among the pull request's files; a deleted one leaves no entry.
+  # Only a file in the repository can be in the pull request.
   if [ -z "$path" ] || [[ "$path" == /* || "$path" == [A-Za-z]:* || "/$path/" == */../* ]] || ! one_line "$path" \
     || [ ! -f "$config" ]; then
     return 0
   fi
-  files="$RUNNER_TEMP/witnyx-pr-files.json"
-  err="$RUNNER_TEMP/witnyx-pr-files.err"
-  if ! gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$pr/files" > "$files" 2> "$err" \
-    || ! jq -se 'all(type == "array")' "$files" > /dev/null 2>&1; then
-    annotate warning "The files of pull request #$pr could not be listed, so the comment does not say whether it changes \"not affected\" entries: $(head -n 1 "$err")" >&3
-    return 0
-  fi
-  status=$(jq -rs --arg p "$path" 'first(.[][] | select(.filename == $p) | .status) // empty' "$files")
-  if [ -z "$status" ] || [ "$status" = removed ]; then
-    return 0
-  fi
-  before=$(jq -rs --arg p "$path" 'first(.[][] | select(.filename == $p) | .previous_filename // .filename)' "$files")
-  base="$RUNNER_TEMP/witnyx-config-base.yml"
-  head="$RUNNER_TEMP/witnyx-config-head.yml"
-  : > "$base"
-  cp "$config" "$head"
-  if [ "$status" != added ]; then
-    sha=$(jq -r '.pull_request.base.sha // empty' "${GITHUB_EVENT_PATH:-/dev/null}" 2> /dev/null)
-    url=$(jq -rn --arg p "$before" '$p | split("/") | map(@uri) | join("/")')
-    found=false
-    if ! [[ "$sha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
-      echo 'the pull request event names no base commit' > "$err"
-    elif gh api -H 'Accept: application/vnd.github.raw' "repos/$GITHUB_REPOSITORY/contents/$url?ref=$sha" \
-      > "$base" 2> "$err"; then
-      found=true
-    fi
-    if [ "$found" = false ]; then
-      annotate warning "The base branch's $path could not be read, so the comment cannot list the \"not affected\" entries this pull request changes: $(head -n 1 "$err")" >&3
+  # A link, or a linked folder on the way, leads to a file whose base version GitHub may name differently.
+  IFS=/ read -r -a parts <<< "$path"
+  part=
+  for name in "${parts[@]}"; do
+    part=${part:+$part/}$name
+    if [ -L "$part" ]; then
       cannot_tell "$path"
       return 0
     fi
+  done
+  base="$RUNNER_TEMP/witnyx-config-base.yml"
+  head="$RUNNER_TEMP/witnyx-config-head.yml"
+  err="$RUNNER_TEMP/witnyx-config-base.err"
+  : > "$base"
+  cp "$config" "$head"
+  sha=$(jq -r '.pull_request.base.sha // empty' "${GITHUB_EVENT_PATH:-/dev/null}" 2> /dev/null)
+  url=$(jq -rn --arg p "$path" '$p | split("/") | map(@uri) | join("/")')
+  if ! [[ "$sha" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+    echo 'the pull request event names no base commit' > "$err"
+  elif gh api -H 'Accept: application/vnd.github.raw' "repos/$GITHUB_REPOSITORY/contents/$url?ref=$sha" \
+    > "$base" 2> "$err" || grep -q 'HTTP 404' "$err"; then
+    # Not found: the base commit has no such file, so every entry is new.
+    if grep -q 'HTTP 404' "$err"; then : > "$base"; fi
+    if ! cmp -s "$base" "$head" && ! LC_ALL=C awk -v config="$path" -f "$(dirname "$0")/not-affected.awk" \
+      "$base" "$head"; then
+      cannot_tell "$path"
+    fi
+    return 0
   fi
-  if ! awk -v config="$path" -f "$(dirname "$0")/not-affected.awk" "$base" "$head"; then
-    cannot_tell "$path"
-  fi
+  annotate warning "The base commit's $path could not be read, so the comment cannot list the \"not affected\" entries this pull request changes: $(head -n 1 "$err")" >&3
+  cannot_tell "$path"
 }
 
 if [ -z "$INPUT_BASELINE" ]; then
@@ -189,7 +187,7 @@ fi
 section="$RUNNER_TEMP/witnyx-not-affected.md"
 : > "$section"
 if [ -n "$pr" ]; then
-  not_affected_section "$pr" 3>&1 > "$section"
+  not_affected_section 3>&1 > "$section"
 fi
 {
   echo

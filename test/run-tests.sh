@@ -317,9 +317,8 @@ esac
 EOF
 cat > "$work/diffbin/gh" <<'EOF'
 #!/bin/sh
-# Stand-in for gh: logs each call and answers from FAKE_TAG, FAKE_ASSETS, FAKE_COMMENT_ID and FAKE_GH_DENY, the
-# pull request's files from FAKE_PR_FILES (FAKE_FILES_FAIL: that call fails) and the base branch's config from
-# FAKE_BASE_CONFIG (no such file: HTTP 404).
+# Stand-in for gh: logs each call and answers from FAKE_TAG, FAKE_ASSETS, FAKE_COMMENT_ID and FAKE_GH_DENY, and the
+# base commit's config from FAKE_BASE_CONFIG (no such file: HTTP 404; FAKE_BASE_FAIL: HTTP 502).
 echo "$*" >> "$FAKE_GH_LOG"
 case "$1 $2" in
   'release view')
@@ -336,13 +335,9 @@ case "$1 $2" in
     if [ ! -f "$FAKE_ASSETS/$name" ]; then echo 'no assets match the file pattern' >&2; exit 1; fi
     cp "$FAKE_ASSETS/$name" "$dir/$name" ;;
   'api --paginate')
-    case "$3" in
-      */pulls/*/files)
-        if [ -n "$FAKE_FILES_FAIL" ]; then echo 'gh: Server Error (HTTP 502)' >&2; exit 1; fi
-        cat "$FAKE_PR_FILES" ;;
-      *) echo "$FAKE_COMMENT_ID" ;;
-    esac ;;
+    echo "$FAKE_COMMENT_ID" ;;
   'api -H')
+    if [ -n "$FAKE_BASE_FAIL" ]; then echo 'gh: Server Error (HTTP 502)' >&2; exit 1; fi
     if [ ! -f "$FAKE_BASE_CONFIG" ]; then echo 'gh: Not Found (HTTP 404)' >&2; exit 1; fi
     cat "$FAKE_BASE_CONFIG" ;;
   'api --method')
@@ -355,20 +350,20 @@ EOF
 chmod +x "$work/diffbin/witnyx" "$work/diffbin/gh"
 
 # What compare() runs with: the release's tag and assets, the comment found, a refused comment, the event and ref;
-# the files the pull request changes (pr_files, JSON), whether listing them fails, the config of the base branch and
-# of the workspace (empty: no such file) and the input args.
+# whether reading the base commit's config fails, that config and the workspace's (empty: no such file), the input
+# args, and a function that changes the workspace before the run.
 fake_tag=v1.0.0
 fake_comment=
 fake_deny=
 event=pull_request
 ref=refs/pull/7/merge
 diff_report=witnyx-report.json
-pr_files='[]'
-files_fail=
+base_fail=
 base_config=
 head_config=
 diff_args=
 base_sha=0123456789abcdef0123456789abcdef01234567
+ws_hook=
 assets() { # assets FILE...: the release's assets are exactly these files
   rm -rf "$work/assets"
   mkdir -p "$work/assets"
@@ -385,17 +380,16 @@ compare() { # compare FAKE_DIFF BASELINE PR_COMMENT: runs diff.sh after a passin
   printf '{"result":{"status":"pass"},"sbom":{"path":"bom.json"}}' > "$work/dws/witnyx-report.json"
   echo '{}' > "$work/dws/bom.json"
   printf '{"pull_request":{"number":7,"base":{"sha":"%s"}}}' "$base_sha" > "$work/event.json"
-  printf '%s' "$pr_files" > "$work/pr-files.json"
   rm -f "$work/base.yml"
   if [ -n "$base_config" ]; then printf '%s\n' "$base_config" > "$work/base.yml"; fi
   if [ -n "$head_config" ]; then
     mkdir -p "$(dirname "$work/dws/${head_path:-.witnyx.yml}")"
     printf '%s\n' "$head_config" > "$work/dws/${head_path:-.witnyx.yml}"
   fi
+  if [ -n "$ws_hook" ]; then (cd "$work/dws" && "$ws_hook"); fi
   (cd "$work/dws" && PATH="$work/diffbin:$PATH" FAKE_DIFF=$1 FAKE_DIFF_ARGS="$work/diff.args" FAKE_GH_LOG="$work/gh.log" \
     FAKE_GH_BODY="$work/gh.body" FAKE_TAG=$fake_tag FAKE_ASSETS="$work/assets" FAKE_COMMENT_ID=$fake_comment \
-    FAKE_GH_DENY=$fake_deny FAKE_PR_FILES="$work/pr-files.json" FAKE_FILES_FAIL=$files_fail \
-    FAKE_BASE_CONFIG="$work/base.yml" INPUT_ARGS=$diff_args \
+    FAKE_GH_DENY=$fake_deny FAKE_BASE_FAIL=$base_fail FAKE_BASE_CONFIG="$work/base.yml" INPUT_ARGS=$diff_args \
     INPUT_BASELINE=$2 INPUT_PR_COMMENT=$3 INPUT_SBOM='' INPUT_REPORT_FILE=$diff_report \
     RUNNER_TEMP="$work/dtemp" GITHUB_OUTPUT="$work/dws.output" GITHUB_STEP_SUMMARY="$work/dws.summary" \
     GITHUB_REPOSITORY=acme/app GITHUB_EVENT_NAME=$event GITHUB_EVENT_PATH="$work/event.json" GITHUB_REF=$ref \
@@ -542,7 +536,6 @@ notAffected:
     approvedBy:
     approvedOn: ~
     expires: 2027-01-01'
-pr_files='[{"filename":"src/app.js","status":"modified"},{"filename":".witnyx.yml","status":"modified"}]'
 section='### "Not affected" entries changed in this pull request
 
 This pull request adds or changes 3 "not affected" entries in `.witnyx.yml`. An entry counts only once a person has approved it, and that approval is only as trustworthy as the review of this change: check that each approval comes from the person it names, and that it covers the entry as it reads now.
@@ -557,41 +550,40 @@ check 'the comment lists them under the marker, before the diff' "<!-- witnyx/ch
   "$(head -n 12 "$work/gh.body")"
 check 'the summary lists them too, before the diff' "${section}${nl}${nl}## Witnyx diff" \
   "$(sed -n '/^### "Not affected"/,/^## Witnyx diff/p' "$work/dws.summary")"
-check 'the base branch'"'"'s config is read at the base commit' \
+check 'the config is read at the base commit' \
   "api -H Accept: application/vnd.github.raw repos/acme/app/contents/.witnyx.yml?ref=$base_sha" \
   "$(grep '^api -H' "$work/gh.log")"
-check 'the pull request'"'"'s files are listed' 1 "$(grep -c '^api --paginate repos/acme/app/pulls/7/files$' "$work/gh.log")"
+check 'and not from the pull request'"'"'s files, which GitHub lists only up to 3,000' 0 "$(grep -c '/files' "$work/gh.log")"
 check 'no annotation then' '' "$(annotations)"
 
 compare ok latest-release false >/dev/null
 check 'without pr-comment the summary still lists them' 1 "$(grep -c '^| `CVE-2023-0001`' "$work/dws.summary")"
 
-pr_files='[{"filename":"src/app.js","status":"modified"}]'
+saved_head=$head_config
+head_config=$base_config
 compare ok latest-release true >/dev/null
 check 'a pull request that leaves the config as it is: no section' "<!-- witnyx/check:diff -->${nl}## Witnyx diff" \
   "$(head -n 2 "$work/gh.body")"
-check 'and the base branch'"'"'s config is not read' 0 "$(grep -c '^api -H' "$work/gh.log")"
+head_config=$saved_head
 
-pr_files='[{"filename":".witnyx.yml","status":"added"}]'
+saved_base=$base_config
+base_config=
 compare ok latest-release true >/dev/null
-check 'a pull request that adds the config: every entry is added' \
+check 'a config the base commit lacks (HTTP 404): every entry is added' \
   'added added added added' "$(grep '^| `CVE' "$work/gh.body" | cut -d'|' -f4 | tr -d ' ' | paste -sd' ' -)"
-check 'and nothing is read from the base branch' 0 "$(grep -c '^api -H' "$work/gh.log")"
 check 'an approval in it is one given in this pull request' 3 "$(grep -c '(in this pull request)' "$work/gh.body")"
+check 'and no annotation then' '' "$(annotations)"
+base_config=$saved_base
 
-pr_files='[{"filename":"ci/witnyx.yml","previous_filename":"ci/old name.yml","status":"renamed"}]'
-diff_args='--offline --config ./ci/witnyx.yml'
-head_path=ci/witnyx.yml
+diff_args='--offline --config ./ci/a#b.yml'
+head_path='ci/a#b.yml'
 compare ok latest-release true >/dev/null
-check 'a --config in args is the file compared; a renamed one is read under its old name' \
-  "api -H Accept: application/vnd.github.raw repos/acme/app/contents/ci/old%20name.yml?ref=$base_sha" \
+check 'a --config in args is the file compared, its path encoded' \
+  "api -H Accept: application/vnd.github.raw repos/acme/app/contents/ci/a%23b.yml?ref=$base_sha" \
   "$(grep '^api -H' "$work/gh.log")"
-check 'and the text names it' 1 "$(grep -c 'entries in `ci/witnyx.yml`' "$work/gh.body")"
+check 'and the text names it' 1 "$(grep -c 'entries in `ci/a#b.yml`' "$work/gh.body")"
 diff_args=
 head_path=
-pr_files='[{"filename":".witnyx.yml","status":"modified"}]'
-
-saved_head=$head_config
 head_config="${base_config/failOn: \[exploited\]/failOn: [exploited, eol]}"
 compare ok latest-release true >/dev/null
 check 'a change outside notAffected: no section' "<!-- witnyx/check:diff -->${nl}## Witnyx diff" "$(head -n 2 "$work/gh.body")"
@@ -626,29 +618,83 @@ head_config='version: 1
 notAffected: [{id: CVE-2021-44228, component: pkg:npm/x@1.0.0, approvedBy: Sam}]'
 cannot_tell='### "Not affected" entries changed in this pull request
 
-This pull request changes `.witnyx.yml`, and Witnyx could not tell which "not affected" entries it adds or changes. An entry counts only once a person has approved it: review every change to the entries in `notAffected`.'
+Witnyx could not tell whether this pull request adds or changes "not affected" entries in `.witnyx.yml`. An entry counts only once a person has approved it: review every change to the entries in `notAffected`, and to the file.'
 compare ok latest-release true >/dev/null
 check 'entries it cannot read: the comment asks for a review of them all' "<!-- witnyx/check:diff -->${nl}${cannot_tell}" \
   "$(head -n 4 "$work/gh.body")"
-check 'and no annotation then' '' "$(annotations)"
-head_config=$saved_head
-
+check 'and no annotation then, as nothing failed' '' "$(annotations)"
 saved_base=$base_config
-base_config=
-check 'the base branch'"'"'s config cannot be read: the step stays green' step=0 "$(compare ok latest-release true)"
-check 'the comment asks for a review of them all' "<!-- witnyx/check:diff -->${nl}${cannot_tell}" "$(head -n 4 "$work/gh.body")"
-check 'and a warning says why' \
-  "::warning title=Witnyx diff::The base branch's .witnyx.yml could not be read, so the comment cannot list the \"not affected\" entries this pull request changes: gh: Not Found (HTTP 404)" \
-  "$(annotations)"
+base_config=$head_config
+compare ok latest-release true >/dev/null
+check 'a file it cannot read, left as it is: no section' "<!-- witnyx/check:diff -->${nl}## Witnyx diff" \
+  "$(head -n 2 "$work/gh.body")"
 base_config=$saved_base
 
-files_fail=1
-check 'the pull request'"'"'s files cannot be listed: the step stays green' step=0 "$(compare ok latest-release true)"
-check 'the comment has the diff alone' "<!-- witnyx/check:diff -->${nl}## Witnyx diff" "$(head -n 2 "$work/gh.body")"
+# What witnyx check reads but this reading could get wrong is a review of everything (security review of #16).
+entry='  - id: CVE-2021-44228
+    component: pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1
+    justification: vulnerable_code_not_in_execute_path'
+unreadable() { # unreadable NAME CONFIG: that config in the pull request makes the comment ask for a full review
+  head_config=$2
+  compare ok latest-release true >/dev/null
+  check "$1: a review of every entry" "<!-- witnyx/check:diff -->${nl}${cannot_tell}" "$(head -n 4 "$work/gh.body")"
+}
+unreadable 'a quoted key' "version: 1${nl}notAffected:${nl}${entry}${nl}    \"approvedBy\": Evil <e@example.com>"
+unreadable 'an entry in flow style' "version: 1${nl}notAffected:${nl}  - {id: CVE-1, component: pkg:npm/x@1.0.0, approvedBy: Evil}"
+unreadable 'an alias' "version: 1${nl}who: &who Evil${nl}notAffected:${nl}${entry}${nl}    approvedBy: *who"
+unreadable 'a merge key' "version: 1${nl}notAffected:${nl}${entry}${nl}    <<: {approvedBy: Evil}"
+unreadable 'an anchored entry' "version: 1${nl}notAffected:${nl}  - &e${nl}    id: CVE-1"
+unreadable 'a tag' "version: 1${nl}notAffected:${nl}${entry}${nl}    approvedBy: !!str Evil"
+unreadable 'a quoted value over two lines' "version: 1${nl}notAffected:${nl}${entry}${nl}    approvedBy: \"Evil${nl}      Doer\""
+unreadable 'a plain value over two lines' "version: 1${nl}notAffected:${nl}${entry}${nl}    note: one${nl}      approvedBy: Evil"
+unreadable 'a key twice in one entry' "version: 1${nl}notAffected:${nl}${entry}${nl}    approvedBy:${nl}    approvedBy: Evil"
+unreadable 'one mapping instead of a list' "version: 1${nl}notAffected:${nl}  id: CVE-1${nl}  approvedBy: Evil"
+unreadable 'an indented document' "  version: 1${nl}  notAffected:${nl}  ${entry}${nl}      approvedBy: Evil"
+unreadable 'a quoted top-level key' "version: 1${nl}\"notAffected\":${nl}${entry}${nl}    approvedBy: Evil"
+unreadable 'a document in JSON' '{"version": 1, "notAffected": [{"id": "CVE-1", "approvedBy": "Evil"}]}'
+unreadable 'a document after ---' "--- {notAffected: [{id: CVE-1, approvedBy: Evil}]}"
+unreadable 'a second document' "version: 1${nl}---${nl}notAffected:${nl}${entry}"
+unreadable 'a carriage return inside a line' "version: 1$(printf '\r')notAffected:$(printf '\r')${entry}"
+unreadable 'a Unicode line separator inside a line' "version: 1$(printf '\342\200\250')notAffected:${nl}${entry}"
+unreadable 'a tab in the indentation' "version: 1${nl}notAffected:${nl}${entry}${nl}$(printf '\t')approvedBy: Evil"
+unreadable 'a value that YAML reads as a mapping' "version: 1${nl}notAffected:${nl}${entry}${nl}    note: a: b"
+unreadable 'an empty item' "version: 1${nl}notAffected:${nl}  -${nl}    id: CVE-1"
+check 'quoted values as witnyx writes them are read as written' \
+  '| `CVE-2021-44228` | `pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1` | changed | `O'"''"'Brien`, `2026-12-12` (in this pull request) |' \
+  "$(head_config="version: 1${nl}notAffected:${nl}${entry}${nl}    note: \"Caf\\xE9: \\\"not\\\" reached # here\" # a note${nl}    approvedBy: 'O''Brien'${nl}    approvedOn: 2026-12-12"
+  compare ok latest-release true >/dev/null; grep '^| `CVE' "$work/gh.body")"
+check 'a file with Windows line ends is read' 1 "$(head_config="$(printf '%s\n' "$base_config" | sed 's/$/\r/')"
+  compare ok latest-release true >/dev/null; grep -c '^<!-- witnyx/check:diff -->$' "$work/gh.body")"
+check 'and has no change then' '## Witnyx diff' "$(sed -n 2p "$work/gh.body")"
+check 'a block scalar is still read' 1 "$(head_config="version: 1${nl}notAffected:${nl}${entry}${nl}    note: |${nl}      approvedBy: text${nl}    approvedBy: Sam"
+  compare ok latest-release true >/dev/null; grep -c '^| `CVE-2021-44228` | .* | changed | `Sam` (in this pull request) |$' "$work/gh.body")"
+head_config=$saved_head
+
+# A change made through a link: the link, or a linked folder, and the file it leads to (security review of #16).
+link_config() { mkdir -p conf && mv .witnyx.yml conf/real.yml && ln -s conf/real.yml .witnyx.yml; }
+ws_hook=link_config
+compare ok latest-release true >/dev/null
+check 'a config that is a link: a review of every entry' "<!-- witnyx/check:diff -->${nl}${cannot_tell}" \
+  "$(head -n 4 "$work/gh.body")"
+check 'and its base is not read' 0 "$(grep -c '^api -H' "$work/gh.log")"
+link_folder() { mv ci real-ci && ln -s real-ci ci; }
+ws_hook=link_folder
+diff_args='--config ci/witnyx.yml'
+head_path=ci/witnyx.yml
+compare ok latest-release true >/dev/null
+check 'a config in a linked folder: a review of every entry' 1 \
+  "$(grep -c 'could not tell whether this pull request adds or changes "not affected" entries in `ci/witnyx.yml`' "$work/gh.body")"
+ws_hook=
+diff_args=
+head_path=
+
+base_fail=1
+check 'the base commit'"'"'s config cannot be read: the step stays green' step=0 "$(compare ok latest-release true)"
+check 'the comment asks for a review of them all' "<!-- witnyx/check:diff -->${nl}${cannot_tell}" "$(head -n 4 "$work/gh.body")"
 check 'and a warning says why' \
-  "::warning title=Witnyx diff::The files of pull request #7 could not be listed, so the comment does not say whether it changes \"not affected\" entries: gh: Server Error (HTTP 502)" \
+  "::warning title=Witnyx diff::The base commit's .witnyx.yml could not be read, so the comment cannot list the \"not affected\" entries this pull request changes: gh: Server Error (HTTP 502)" \
   "$(annotations)"
-files_fail=
+base_fail=
 
 saved_head=$head_config
 head_config="version: 1
@@ -660,9 +706,8 @@ head_config=$saved_head
 
 event=push
 compare ok latest-release true >/dev/null
-check 'a push: the pull request'"'"'s files are not listed' 0 "$(grep -c 'pulls/' "$work/gh.log")"
+check 'a push: the base config is not read' 0 "$(grep -c '^api -H' "$work/gh.log")"
 event=pull_request
-pr_files='[]'
 base_config=
 head_config=
 check 'a baseline that is not a tag is refused' 1 "$(compare ok '--help' true >/dev/null; annotations | grep -c "baseline must be latest-release or a release tag, not '--help'")"
