@@ -2,7 +2,7 @@
 
 A GitHub Action that runs [Witnyx](https://witnyx.dev), a release security check, on your software bill of materials (SBOM). It reports:
 
-- actively exploited vulnerabilities (CISA's catalogue and ENISA's list);
+- actively exploited vulnerabilities (CISA's catalogue, with ENISA's ID added when ENISA's list has the same one);
 - end-of-life components;
 - the SBOM's quality against the EU minimum and BSI TR-03183-2;
 - whether your repository says how to report a vulnerability.
@@ -189,7 +189,7 @@ A latest release without its SBOM, or no release at all, fails the run: nothing 
 
 **The issue.**
 
-- It opens when the release has an actively exploited vulnerability (CISA's catalogue or ENISA's list) or a known malicious package (an OSV `MAL-` record): the findings of `fail-on: exploited`. Its table says what each one is and what to do.
+- It opens when the release has an actively exploited vulnerability (in CISA's catalogue) or a known malicious package (an OSV `MAL-` record): the findings of `fail-on: exploited`. Its table says what each one is and what to do.
 - Later runs write to the same issue only when something changes, each time with a comment, since GitHub notifies watchers of a comment, not of an edit. That is: a new finding; one that went away (fixed in a newer release, assessed "not affected", or no longer listed); or a newer release that still has findings. A run with nothing new writes nothing.
 - When no finding is left, it closes the issue. It never does so after an incomplete check: a source that could not be reached is no evidence that a finding went away.
 - If you close it yourself while findings remain, one comment records that. It then stays closed until a finding it does not list appears. To clear a finding for good, ship a fix, or record an approved "not affected" entry in `.witnyx.yml`.

@@ -1,5 +1,5 @@
 name: Witnyx release check
-description: Check an SBOM for actively exploited vulnerabilities, end-of-life components, SBOM quality and disclosure gaps.
+description: 'EU Cyber Resilience Act release check: actively exploited vulnerabilities, end of life, SBOM quality, disclosure gaps.'
 author: Witnyx
 branding:
   icon: check-circle
